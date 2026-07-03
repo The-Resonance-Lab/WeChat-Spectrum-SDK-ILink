@@ -1,0 +1,71 @@
+{
+  "name": "wechat-ilink-photon-sdk",
+  "version": "0.1.0",
+  "description": "WeChat iLink bot provider for Spectrum (Photon) — a definePlatform provider over the iLink bot protocol, with durable claim-before-emit inbound and per-contact history.",
+  "keywords": [
+    "spectrum",
+    "photon",
+    "wechat",
+    "weixin",
+    "ilink",
+    "agent",
+    "chatbot",
+    "definePlatform"
+  ],
+  "license": "MIT",
+  "author": "Mootbing",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/The-Resonance-Lab/wechat-ilink-photon-sdk.git"
+  },
+  "homepage": "https://github.com/The-Resonance-Lab/wechat-ilink-photon-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/The-Resonance-Lab/wechat-ilink-photon-sdk/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "UPSTREAM.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "smoke": "tsx scripts/live-smoke.ts",
+    "example:pong": "tsx examples/pong-bot.ts",
+    "example:smoke": "tsx examples/smoke-bot.ts",
+    "prepare": "pnpm build",
+    "prepublishOnly": "pnpm build"
+  },
+  "peerDependencies": {
+    "@spectrum-ts/core": "^8.2.0"
+  },
+  "dependencies": {
+    "zod": "^4.0.0"
+  },
+  "optionalDependencies": {
+    "qrcode-terminal": "^0.12.0"
+  },
+  "devDependencies": {
+    "@spectrum-ts/core": "^8.2.0",
+    "@types/node": "^22.10.0",
+    "tsup": "^8.3.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vitest": "^2.1.8"
+  }
+}

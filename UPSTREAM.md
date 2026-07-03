@@ -1,0 +1,60 @@
+# Embedded upstream: `wechat-ilink-client`
+
+`src/ilink/` is a vendored copy of [`wechat-ilink-client`](https://github.com/photon-hq/wechat-ilink-client),
+bundled into this package's build rather than taken as an npm dependency.
+
+- **Pinned commit:** `71ed22fd7d417f89bb56791f1fdb7f97bf3cdcc9`
+  (The-Resonance-Lab fork `main`, 2026-07-03 — includes the monitor abort-listener
+  fix that npm `wechat-ilink-client@0.1.0` is missing).
+- **Why embedded, not a dependency:** the published npm `0.1.0` is stale and owned
+  by a third party, and the consuming app (`emo.studio`) vendors this SDK as a
+  `file:` dependency built with no registry token — a transitive git/npm dependency
+  would break that flow.
+
+## Local patches
+
+Both patches are behavior-preserving for the happy path and are candidates for
+upstream PRs. When upstream ships them, drop the embed and switch to an npm
+dependency.
+
+### P1 — checked sends (`src/ilink/api/client.ts`)
+
+Upstream `sendMessage`/`sendTyping` return `Promise<void>` and discard the
+response body, so a server rejection signalled as `ret != 0` **inside an HTTP 200
+body** is invisible and reported as a successful send. Patched to parse the body
+and throw `IlinkApiError` on a non-zero `ret` **or `errcode`** (an `errcode`
+rejection — including session-expiry `-14` — was otherwise reported as success);
+the methods now return the parsed `SendMessageResp`/`SendTypingResp`. An empty
+200 body remains treated as success (the backend's success-body shape is
+unobserved here).
+
+### P2 — typed long-poll timeout (`src/ilink/api/client.ts`, `src/ilink/monitor.ts`)
+
+Upstream `getUpdates` swallows a client-side `AbortError` (the long-poll timeout)
+into a synthetic `{ ret: 0, msgs: [] }` success. That masks a black-holed server
+as a healthy poll, defeating any liveness signal derived from poll success.
+Patched to throw a typed `LongPollTimeoutError` instead; the caller decides
+whether an abort means "idle, no news" (advance nothing, keep polling) or "server
+never answered" (feed staleness detection). `monitor.ts` treats it as a benign
+empty poll so the embedded `WeChatClient` keeps its original semantics.
+
+### P3 — drop the manual Content-Length header (`src/ilink/api/client.ts`)
+
+Upstream `buildHeaders` set `Content-Length` manually. Node's bundled `undici`
+rejects a caller-set Content-Length on `fetch` with
+`UND_ERR_INVALID_ARG: invalid content-length header`, which fails **every**
+request. `fetch` computes Content-Length from the body itself, so the header is
+removed.
+
+### P4 — abortable, size-capped media download (`src/ilink/cdn/cdn-download.ts`, `src/ilink/media/download.ts`)
+
+Upstream `fetchCdnBytes` did `Buffer.from(await res.arrayBuffer())` with no
+`AbortSignal` and no byte ceiling, so a huge (or size-lying, or black-holed)
+inbound media response buffers the whole body into memory — OOMing the process
+and taking down the whole multi-provider Spectrum app. Patched to accept a
+`CdnDownloadOptions { signal, maxBytes }`, thread it through
+`downloadAndDecrypt`/`downloadPlain`/`downloadMediaFromItem`, pass `signal` to
+`fetch`, reject early on a `Content-Length` over the cap, and otherwise stream
+`res.body` with a running byte total — cancelling as soon as it exceeds the cap.
+The SDK's content mapper drives this with a real download timeout that aborts the
+in-flight request.
