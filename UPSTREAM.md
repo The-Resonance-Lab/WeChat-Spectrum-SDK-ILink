@@ -58,3 +58,13 @@ and taking down the whole multi-provider Spectrum app. Patched to accept a
 `res.body` with a running byte total — cancelling as soon as it exceeds the cap.
 The SDK's content mapper drives this with a real download timeout that aborts the
 in-flight request.
+
+### P5 — support `upload_full_url` from getUploadUrl (`src/ilink/api/types.ts`, `src/ilink/media/upload.ts`, `src/ilink/cdn/cdn-upload.ts`)
+
+The iLink CDN's `getUploadUrl` now returns a complete `upload_full_url`
+(query already carries `encrypted_query_param`, `filekey`, `taskid`) instead of
+the bare `upload_param` the client expected, so **every media send failed** with
+`getUploadUrl returned no upload_param`. Patched to POST to `upload_full_url`
+verbatim when present (falling back to building the URL from `upload_param`),
+and to accept either field. Verified end-to-end against a live session.
+**Submitted upstream: photon-hq/wechat-ilink-client#3.**

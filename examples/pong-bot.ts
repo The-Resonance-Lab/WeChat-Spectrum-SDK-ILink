@@ -26,7 +26,12 @@ async function main(): Promise<void> {
 
   if (fresh || !(await store.getCredentials())) {
     console.log("Logging in to WeChat iLink…");
-    await runQRLogin(store, { onQRCode: renderQR });
+    // Generous window so the QR keeps refreshing while you scan.
+    await runQRLogin(store, {
+      onQRCode: renderQR,
+      maxRefreshes: 60,
+      timeoutMs: 30 * 60_000,
+    });
     console.log("Login complete.\n");
   }
 
