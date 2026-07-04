@@ -52,10 +52,9 @@ import { MyStore } from "./my-store"; // implements IlinkStateStore
 
 const store = new MyStore();
 
-// First run: QR login (persists credentials into your store).
-if (!(await store.getCredentials())) {
-  await runQRLogin(store, { onQRCode: (url) => console.log("Scan:", url) });
-}
+// First run, or any time you want another scanner: QR login persists/refreshes
+// the scanner's own credential. Existing scanners are not replaced.
+await runQRLogin(store, { onQRCode: (url) => console.log("Scan:", url) });
 
 const app = await Spectrum({
   providers: [wechatIlink.config({ store, lineRef: "wechat" })],
@@ -78,15 +77,28 @@ implementation for examples/tests; production supplies a database-backed one):
 ```ts
 interface IlinkStateStore {
   getCredentials(): Promise<IlinkCredentials | null>;
+  listCredentials?(): Promise<IlinkCredentials[]>;        // active scanner sessions
   saveCredentials(creds: IlinkCredentials): Promise<void>;
-  getCursor(): Promise<string | null>;
+  getCursor(credentialKey?: string): Promise<string | null>;
   claimBatch(batch: ClaimBatch): Promise<ClaimResult>;  // messages + tokens + cursor, atomically
   listUnacked(limit: number): Promise<ClaimedMessage[]>; // restart-sweep source
   ackDispatched(key: string): Promise<void>;
-  getContextToken(userId: string): Promise<string | null>;
+  getContextToken(userId: string, credentialKey?: string): Promise<string | null>;
   acquireExclusive?(): Promise<() => Promise<void>>;      // optional single-poller fence
 }
 ```
+
+When `listCredentials()` is implemented, the runtime starts one poll session per
+credential. Each credential gets its own cursor, context tokens, and inbound
+dedupe scope. This matters because two scanner accounts can see the same
+contact ids or message counters; treating those as global makes the newest QR
+scan kick out the previous scanner.
+
+Inbound records use session-scoped `space.id` / `sender.id` values of the form
+`ilink:{credential}:{user}` (encoded for Spectrum ids). Reply through the same
+`space` you received and the SDK routes the outbound through the right scanner.
+If you call `runtime.send("raw-user-id", ...)` while multiple sessions are ready,
+the SDK refuses the ambiguous send instead of guessing the wrong scanner.
 
 `claimBatch` **must** persist atomically and be idempotent on message key — that
 idempotency is what absorbs the server re-delivery you get after a stale-cursor
@@ -102,8 +114,8 @@ restart.
   success; a missing context token throws `ContextTokenMissingError` (a plain
   error, so a queue can defer it — `UnsupportedError` would be swallowed by core).
 - **Health:** derived from poll recency (`healthSnapshot` action); session expiry
-  (`-14`) marks the provider down and heals when fresh credentials appear — no
-  redeploy needed.
+  (`-14`) marks only that credential down and heals when that scanner refreshes
+  credentials — no redeploy needed.
 - **Session start:** never throws on missing credentials (that would kill the whole
   multi-provider app) — it starts degraded and self-heals after a QR login.
 

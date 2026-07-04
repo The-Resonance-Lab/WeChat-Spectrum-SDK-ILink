@@ -17,6 +17,10 @@ function sha1(input: string): string {
   return crypto.createHash("sha1").update(input).digest("hex");
 }
 
+function encodeAddressPart(value: string): string {
+  return Buffer.from(value, "utf8").toString("base64url");
+}
+
 /** Stable content fingerprint for the fallback tier. */
 function contentFingerprint(msg: WeixinMessage): string {
   const parts: string[] = [];
@@ -39,11 +43,17 @@ function contentFingerprint(msg: WeixinMessage): string {
  *   ilink:{user}:c:{client_id}
  *   ilink:{user}:f:{create_time_ms}:{sha1(content)}
  */
-export function deterministicMessageKey(msg: WeixinMessage): string {
+export function deterministicMessageKey(
+  msg: WeixinMessage,
+  credentialKey?: string,
+): string {
   const user = msg.from_user_id ?? "unknown";
-  if (msg.seq != null) return `ilink:${user}:s:${msg.seq}`;
-  if (msg.message_id != null) return `ilink:${user}:m:${msg.message_id}`;
-  if (msg.client_id) return `ilink:${user}:c:${msg.client_id}`;
+  const prefix = credentialKey
+    ? `ilink:${encodeAddressPart(credentialKey)}:${user}`
+    : `ilink:${user}`;
+  if (msg.seq != null) return `${prefix}:s:${msg.seq}`;
+  if (msg.message_id != null) return `${prefix}:m:${msg.message_id}`;
+  if (msg.client_id) return `${prefix}:c:${msg.client_id}`;
   const ts = msg.create_time_ms ?? 0;
-  return `ilink:${user}:f:${ts}:${contentFingerprint(msg)}`;
+  return `${prefix}:f:${ts}:${contentFingerprint(msg)}`;
 }

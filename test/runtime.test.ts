@@ -23,7 +23,12 @@ async function boot(
   server = new FakeIlinkServer();
   const baseUrl = await server.start();
   const store = new InMemoryIlinkStateStore({
-    credentials: { botToken: "t", accountId: "bot@im.bot", baseUrl },
+    credentials: {
+      botToken: "t",
+      accountId: "bot@im.bot",
+      baseUrl,
+      userId: "scanner-a",
+    },
   });
   runtime = new IlinkRuntime(config(store, overrides));
   const { emit, records } = collectingEmit();
@@ -45,10 +50,14 @@ describe("IlinkRuntime", () => {
     await waitFor(() => records.length === 1);
     const rec = records[0]!;
     expect(rec.content).toMatchObject({ type: "text", text: "hello" });
-    expect(rec.sender.id).toBe("u1");
+    expect(rec.sender.id).toBe("ilink:c2Nhbm5lci1h:dTE");
+    expect(rec.space.id).toBe("ilink:c2Nhbm5lci1h:dTE");
     expect(rec.space.lineRef).toBe("wechat-test");
-    expect(rec.id).toMatch(/^ilink:u1:s:/);
-    expect(await store.getContextToken("u1")).toBe("ctx-u1");
+    expect(rec.space.credentialKey).toBe("scanner-a");
+    expect(rec.fromUserId).toBe("u1");
+    expect(rec.credentialKey).toBe("scanner-a");
+    expect(rec.id).toMatch(/^ilink:c2Nhbm5lci1h:u1:s:/);
+    expect(await store.getContextToken("u1", "scanner-a")).toBe("ctx-u1");
 
     await runtime.ackDispatched(rec.id);
     expect(await store.listUnacked(10)).toHaveLength(0);
@@ -96,13 +105,20 @@ describe("IlinkRuntime", () => {
     server = new FakeIlinkServer();
     const baseUrl = await server.start();
     const store = new InMemoryIlinkStateStore({
-      credentials: { botToken: "t", accountId: "bot@im.bot", baseUrl },
+      credentials: {
+        botToken: "t",
+        accountId: "bot@im.bot",
+        baseUrl,
+        userId: "scanner-a",
+      },
     });
     // Simulate a prior process that claimed a message but crashed before ack.
     await store.claimBatch({
+      credentialKey: "scanner-a",
       accepted: [
         {
-          key: "ilink:u9:s:1",
+          credentialKey: "scanner-a",
+          key: "ilink:c2Nhbm5lci1h:u9:s:1",
           message: userText("recovered", { from_user_id: "u9", seq: 1 }),
         },
       ],
@@ -123,7 +139,9 @@ describe("IlinkRuntime", () => {
     const { server, store, records } = await boot({ shadow: true });
     server.pushUpdate({ msgs: [userText("shadowed")], get_updates_buf: "s1" });
     // The batch is claimed (token persisted) but nothing is emitted.
-    await waitFor(async () => (await store.getContextToken("u1")) === "ctx-u1");
+    await waitFor(
+      async () => (await store.getContextToken("u1", "scanner-a")) === "ctx-u1",
+    );
     await new Promise((r) => setTimeout(r, 150));
     expect(records).toHaveLength(0);
     expect(await store.listUnacked(10)).toHaveLength(1);
@@ -144,7 +162,12 @@ describe("IlinkRuntime", () => {
     server = new FakeIlinkServer();
     const baseUrl = await server.start();
     const store = new InMemoryIlinkStateStore({
-      credentials: { botToken: "dead", accountId: "bot@im.bot", baseUrl },
+      credentials: {
+        botToken: "dead",
+        accountId: "bot@im.bot",
+        baseUrl,
+        userId: "scanner-a",
+      },
     });
     runtime = new IlinkRuntime(config(store, { credentialPollMs: 50 }));
     const { emit, records } = collectingEmit();
@@ -161,7 +184,12 @@ describe("IlinkRuntime", () => {
     expect(records).toHaveLength(0);
 
     // Operator re-logs-in: a new token lands in the store.
-    await store.saveCredentials({ botToken: "fresh", accountId: "bot@im.bot", baseUrl });
+    await store.saveCredentials({
+      botToken: "fresh",
+      accountId: "bot@im.bot",
+      baseUrl,
+      userId: "scanner-a",
+    });
     server.pushUpdate({ msgs: [userText("after-relogin")], get_updates_buf: "y" });
     await waitFor(
       () =>
@@ -174,8 +202,8 @@ describe("IlinkRuntime", () => {
   });
 
   it("throws ContextTokenMissingError when replying to an unknown user", async () => {
-    const { server, runtime } = await boot();
-    await waitFor(() => server.pollCount >= 1); // ensures the client is constructed
+    const { runtime } = await boot();
+    await waitFor(async () => (await runtime.healthSnapshot()).sessionState === "ready");
     await expect(
       runtime.send("nobody", { type: "text", text: "hi" } as never),
     ).rejects.toMatchObject({ name: "ContextTokenMissingError" });
@@ -185,14 +213,26 @@ describe("IlinkRuntime", () => {
     server = new FakeIlinkServer();
     const baseUrl = await server.start();
     const store = new InMemoryIlinkStateStore({
-      credentials: { botToken: "t", accountId: "bot@im.bot", baseUrl },
+      credentials: {
+        botToken: "t",
+        accountId: "bot@im.bot",
+        baseUrl,
+        userId: "scanner-a",
+      },
     });
     // Pre-claim 450 unacked rows — more than the 200-row page size.
     const accepted = Array.from({ length: 450 }, (_, i) => ({
-      key: `ilink:u:s:${i}`,
+      credentialKey: "scanner-a",
+      key: `ilink:c2Nhbm5lci1h:u:s:${i}`,
       message: userText(`m${i}`, { from_user_id: "u", seq: i }),
     }));
-    await store.claimBatch({ accepted, filtered: [], cursor: "c", contextTokens: {} });
+    await store.claimBatch({
+      credentialKey: "scanner-a",
+      accepted,
+      filtered: [],
+      cursor: "c",
+      contextTokens: {},
+    });
 
     runtime = new IlinkRuntime(config(store));
     const { emit, records } = collectingEmit();
@@ -201,5 +241,43 @@ describe("IlinkRuntime", () => {
     // All 450 must be re-emitted, not just the first page.
     await waitFor(() => records.length === 450, { timeoutMs: 8000 });
     expect(new Set(records.map((r) => r.id)).size).toBe(450);
+  });
+
+  it("keeps scanner sessions separate and rejects ambiguous unscoped sends", async () => {
+    const { baseUrl, server, store, runtime } = await boot({ credentialPollMs: 50 });
+    await store.saveCredentials({
+      botToken: "t2",
+      accountId: "bot2@im.bot",
+      baseUrl,
+      userId: "scanner-b",
+    });
+
+    await waitFor(async () => {
+      const sessions = (await runtime.healthSnapshot()).sessions ?? [];
+      return (
+        sessions.length === 2 &&
+        sessions.every((session) => session.sessionState === "ready")
+      );
+    });
+
+    await expect(
+      runtime.send("u1", { type: "text", text: "ambiguous" } as never),
+    ).rejects.toThrow(/not session-scoped/);
+
+    await store.claimBatch({
+      credentialKey: "scanner-b",
+      accepted: [],
+      filtered: [],
+      cursor: "b",
+      contextTokens: { u1: "ctx-b" },
+    });
+
+    await runtime.send("ilink:c2Nhbm5lci1i:dTE", {
+      type: "text",
+      text: "scoped",
+    } as never);
+
+    expect(server.sends.at(-1)?.msg?.to_user_id).toBe("u1");
+    expect(server.sends.at(-1)?.msg?.context_token).toBe("ctx-b");
   });
 });
