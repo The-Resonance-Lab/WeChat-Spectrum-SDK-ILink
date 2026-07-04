@@ -8,6 +8,13 @@ describe("deterministicMessageKey", () => {
     expect(deterministicMessageKey(msg)).toBe("ilink:alice:s:7");
   });
 
+  it("can additionally scope by credential/session", () => {
+    const msg: WeixinMessage = { from_user_id: "alice", seq: 7 };
+    expect(deterministicMessageKey(msg, "scanner-a")).toBe(
+      "ilink:c2Nhbm5lci1h:alice:s:7",
+    );
+  });
+
   it("falls back through message_id then client_id", () => {
     expect(deterministicMessageKey({ from_user_id: "a", message_id: 9 })).toBe(
       "ilink:a:m:9",

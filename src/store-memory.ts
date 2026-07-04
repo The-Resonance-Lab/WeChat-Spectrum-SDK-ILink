@@ -15,6 +15,7 @@ import type {
 import type { WeixinMessage } from "./ilink/index.js";
 
 interface Row {
+  credentialKey: string;
   message: WeixinMessage;
   acked: boolean;
 }
@@ -27,39 +28,51 @@ export interface InMemoryStoreOptions {
 }
 
 export class InMemoryIlinkStateStore implements IlinkStateStore {
-  private credentials: IlinkCredentials | null;
-  private cursor: string | null;
+  private readonly credentials = new Map<string, IlinkCredentials>();
+  private readonly cursors = new Map<string, string>();
   private readonly rows = new Map<string, Row>();
   private readonly tokens = new Map<string, string>();
 
   constructor(opts: InMemoryStoreOptions = {}) {
-    this.credentials = opts.credentials ?? null;
-    this.cursor = opts.cursor ?? null;
+    let seededKey = "default";
+    if (opts.credentials) {
+      seededKey = credentialKeyForCredentials(opts.credentials);
+      this.credentials.set(seededKey, opts.credentials);
+    }
+    if (opts.cursor != null) {
+      this.cursors.set(seededKey, opts.cursor);
+    }
   }
 
   async getCredentials(): Promise<IlinkCredentials | null> {
-    return this.credentials;
+    const rows = await this.listCredentials();
+    return rows[0] ?? null;
+  }
+
+  async listCredentials(): Promise<IlinkCredentials[]> {
+    return [...this.credentials.values()];
   }
 
   async saveCredentials(creds: IlinkCredentials): Promise<void> {
-    this.credentials = creds;
+    this.credentials.set(credentialKeyForCredentials(creds), creds);
   }
 
-  async getCursor(): Promise<string | null> {
-    return this.cursor;
+  async getCursor(credentialKey = "default"): Promise<string | null> {
+    return this.cursors.get(credentialKey) ?? null;
   }
 
   async claimBatch(batch: ClaimBatch): Promise<ClaimResult> {
+    const credentialKey = batch.credentialKey ?? "default";
     const freshKeys: string[] = [];
     for (const item of batch.accepted) {
       if (this.rows.has(item.key)) continue; // idempotent: absorb re-delivery
-      this.rows.set(item.key, { message: item.message, acked: false });
+      this.rows.set(item.key, { credentialKey, message: item.message, acked: false });
       freshKeys.push(item.key);
     }
     for (const [userId, token] of Object.entries(batch.contextTokens)) {
-      this.tokens.set(userId, token);
+      this.tokens.set(`${credentialKey}\0${userId}`, token);
     }
-    this.cursor = batch.cursor;
+    this.cursors.set(credentialKey, batch.cursor);
     return { freshKeys };
   }
 
@@ -73,7 +86,7 @@ export class InMemoryIlinkStateStore implements IlinkStateStore {
         continue;
       }
       if (row.acked) continue;
-      out.push({ key, message: row.message });
+      out.push({ credentialKey: row.credentialKey, key, message: row.message });
       if (out.length >= limit) break;
     }
     return out;
@@ -84,7 +97,15 @@ export class InMemoryIlinkStateStore implements IlinkStateStore {
     if (row) row.acked = true;
   }
 
-  async getContextToken(userId: string): Promise<string | null> {
-    return this.tokens.get(userId) ?? null;
+  async getContextToken(userId: string, credentialKey?: string): Promise<string | null> {
+    if (credentialKey) return this.tokens.get(`${credentialKey}\0${userId}`) ?? null;
+    const matches = [...this.tokens.entries()].filter(([key]) =>
+      key.endsWith(`\0${userId}`),
+    );
+    return matches.length === 1 ? matches[0]![1] : null;
   }
+}
+
+function credentialKeyForCredentials(creds: IlinkCredentials): string {
+  return creds.userId?.trim() || creds.accountId.trim() || "default";
 }

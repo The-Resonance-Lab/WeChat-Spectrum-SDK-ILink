@@ -64,6 +64,8 @@ export interface IlinkCredentials {
 
 /** A message the runtime accepted for dispatch (post-filter). */
 export interface ClaimedMessage {
+  /** iLink credential/session that claimed this message. */
+  credentialKey?: string;
   /** Deterministic, sender-scoped dedupe key (also the Spectrum message id). */
   key: string;
   /** The raw protocol message. */
@@ -78,6 +80,8 @@ export interface FilteredMessage {
 
 /** One poll's worth of durable state to commit atomically. */
 export interface ClaimBatch {
+  /** iLink credential/session that owns this cursor and context-token batch. */
+  credentialKey?: string;
   /** Post-filter messages to persist as pending and then emit. */
   accepted: ClaimedMessage[];
   /** Dropped messages, for skip-reason counters. */
@@ -108,10 +112,15 @@ export interface ClaimResult {
  */
 export interface IlinkStateStore {
   getCredentials(): Promise<IlinkCredentials | null>;
+  /**
+   * Load every active credential for this line. Stores that do not implement
+   * this remain backward compatible: the runtime falls back to getCredentials().
+   */
+  listCredentials?(): Promise<IlinkCredentials[]>;
   saveCredentials(creds: IlinkCredentials): Promise<void>;
 
   /** Load the persisted sync cursor, or null to start fresh. */
-  getCursor(): Promise<string | null>;
+  getCursor(credentialKey?: string): Promise<string | null>;
 
   /**
    * Atomically persist a batch (messages as `pending` + context tokens +
@@ -135,7 +144,7 @@ export interface IlinkStateStore {
   ackDispatched(key: string): Promise<void>;
 
   /** Resolve a durable context token for a user (send-path fallback). */
-  getContextToken(userId: string): Promise<string | null>;
+  getContextToken(userId: string, credentialKey?: string): Promise<string | null>;
 
   /**
    * Optional single-consumer fence. When provided, the runtime calls it before
@@ -151,6 +160,17 @@ export interface IlinkStateStore {
 
 export type SessionState = "starting" | "ready" | "down" | "expired";
 
+export interface IlinkSessionHealth {
+  credentialKey: string;
+  accountId: string;
+  userId: string | null;
+  sessionState: SessionState;
+  cursorAgeMs: number | null;
+  lastPollAt: number | null;
+  consecutiveErrors: number;
+  lastError: string | null;
+}
+
 /** A point-in-time view of provider health, surfaced via the instance action. */
 export interface HealthSnapshot {
   sessionState: SessionState;
@@ -163,6 +183,8 @@ export interface HealthSnapshot {
   /** Rows claimed but not yet acked. */
   pendingCount: number;
   lastError: string | null;
+  /** Per-credential health when the store exposes multiple sessions. */
+  sessions?: IlinkSessionHealth[];
 }
 
 // ---------------------------------------------------------------------------
@@ -174,9 +196,10 @@ export interface IlinkInbound {
   id: string;
   content: Content;
   sender: { id: string };
-  space: { id: string; lineRef: string };
+  space: { id: string; lineRef: string; credentialKey?: string };
   timestamp: Date;
   fromUserId: string;
+  credentialKey?: string;
   msgType: number;
 }
 

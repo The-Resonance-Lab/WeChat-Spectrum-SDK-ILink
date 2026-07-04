@@ -7,7 +7,7 @@
  * `claimBatch`, and only then emits into Spectrum. A crash before the commit
  * replays from the stale cursor (dedupe absorbs it); a crash after the commit
  * re-emits from the startup sweep. Emit into Spectrum is fire-and-forget past
- * the broadcast boundary, so "emitted" never means "processed" — the app acks
+ * the broadcast boundary, so "emitted" never means "processed" - the app acks
  * out-of-band via the `ackDispatched` action, and unacked rows are re-swept.
  */
 import {
@@ -25,7 +25,9 @@ import {
   type ClaimBatch,
   type ClaimedMessage,
   type HealthSnapshot,
+  type IlinkCredentials,
   type IlinkInbound,
+  type IlinkSessionHealth,
   type SessionState,
   type WeChatIlinkConfig,
 } from "./types.js";
@@ -39,6 +41,28 @@ const MAX_CONSECUTIVE_BEFORE_BACKOFF = 3;
 const HEARTBEAT_MIN_INTERVAL_MS = 15_000;
 
 type EmitFn = (record: IlinkInbound) => Promise<void>;
+
+interface RuntimeSession {
+  credentialKey: string;
+  accountId: string;
+  userId?: string;
+  currentToken: string;
+  api: ApiClient | null;
+  cursor: string;
+  contextTokens: Map<string, string>;
+  sessionState: SessionState;
+  startedAt: number;
+  lastRealResponseAt: number | null;
+  lastPollAt: number | null;
+  consecutiveErrors: number;
+  lastError: string | null;
+  lastHeartbeatLoggedAt: number;
+  lastSend: number;
+  sendChain: Promise<void>;
+  controller: AbortController;
+  loopDone: Promise<void>;
+  removeParentAbort?: () => void;
+}
 
 const delay = (ms: number, signal?: AbortSignal): Promise<void> =>
   new Promise((resolve) => {
@@ -57,37 +81,64 @@ function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function credentialKeyForCredentials(creds: IlinkCredentials): string {
+  return creds.userId?.trim() || creds.accountId.trim() || "default";
+}
+
+function encodeAddressPart(value: string): string {
+  return Buffer.from(value, "utf8").toString("base64url");
+}
+
+function decodeAddressPart(value: string): string {
+  try {
+    if (/^[A-Za-z0-9_-]+$/.test(value)) {
+      const decoded = Buffer.from(value, "base64url").toString("utf8");
+      if (encodeAddressPart(decoded) === value) return decoded;
+    }
+  } catch {
+    // Fall through to URI/raw decoding.
+  }
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function scopedUserAddress(credentialKey: string, userId: string): string {
+  return `ilink:${encodeAddressPart(credentialKey)}:${encodeAddressPart(userId)}`;
+}
+
+function parseScopedUserAddress(value: string): {
+  credentialKey: string | null;
+  userId: string;
+} {
+  if (!value.startsWith("ilink:")) return { credentialKey: null, userId: value };
+  const rest = value.slice("ilink:".length);
+  const split = rest.indexOf(":");
+  if (split <= 0) return { credentialKey: null, userId: value };
+  return {
+    credentialKey: decodeAddressPart(rest.slice(0, split)),
+    userId: decodeAddressPart(rest.slice(split + 1)),
+  };
+}
+
 export class IlinkRuntime {
   readonly config: WeChatIlinkConfig;
-  private api: ApiClient | null = null;
-  private accountId: string | undefined;
-  private currentToken: string | undefined;
-  /** A token that returned -14; do not re-adopt it — wait for a fresh one. */
-  private expiredToken: string | undefined;
 
-  private cursor = "";
-  private readonly contextTokens = new Map<string, string>();
+  private readonly sessions = new Map<string, RuntimeSession>();
+  private readonly filterCounters: Record<string, number> = {};
 
-  // Health
   private sessionState: SessionState = "starting";
   private startedAt = 0;
-  private lastRealResponseAt: number | null = null;
-  private lastPollAt: number | null = null;
-  private consecutiveErrors = 0;
-  private readonly filterCounters: Record<string, number> = {};
   private lastError: string | null = null;
-  private lastHeartbeatLoggedAt = 0;
 
-  // Lifecycle
   private controller?: AbortController;
   private loopDone: Promise<void> = Promise.resolve();
   private releaseExclusive?: () => Promise<void>;
   private stopping = false;
   private sweeping = false;
-
-  // Send pacing
-  private lastSend = 0;
-  private sendChain: Promise<void> = Promise.resolve();
+  private noCredentialsLogged = false;
 
   constructor(config: WeChatIlinkConfig) {
     this.config = config;
@@ -97,18 +148,11 @@ export class IlinkRuntime {
     console.error(`[wechat-ilink] ${msg}`);
   }
 
-  // -----------------------------------------------------------------------
-  // Public lifecycle (driven by the provider's messages() stream)
-  // -----------------------------------------------------------------------
-
   start(emit: EmitFn, end: (error?: unknown) => void): void {
     this.controller = new AbortController();
     this.loopDone = this.run(emit, this.controller.signal)
       .then(() => end())
       .catch((err) => {
-        // The poll loop is the only health writer; if it dies, health must not
-        // stay frozen at its last value (an external watchdog would never
-        // restart a silently-dead provider).
         this.sessionState = "down";
         this.lastError = errMessage(err);
         end(err);
@@ -129,24 +173,10 @@ export class IlinkRuntime {
     }
   }
 
-  // -----------------------------------------------------------------------
-  // Main loop
-  // -----------------------------------------------------------------------
-
   private async run(emit: EmitFn, signal: AbortSignal): Promise<void> {
     this.startedAt = Date.now();
     if (this.config.store.acquireExclusive) {
       this.releaseExclusive = await this.config.store.acquireExclusive();
-    }
-
-    await this.ensureReady(signal);
-    if (signal.aborted) return;
-
-    // Recover anything claimed but not dispatched before a prior crash.
-    if (!this.config.shadow) {
-      await this.sweepUnacked(emit).catch((err) =>
-        this.log(`startup sweep failed: ${errMessage(err)}`),
-      );
     }
 
     let reemitTimer: ReturnType<typeof setInterval> | undefined;
@@ -157,144 +187,220 @@ export class IlinkRuntime {
       reemitTimer.unref?.();
     }
 
-    let nextTimeoutMs = this.config.longPollTimeoutMs;
+    let startupSweepDone = false;
     try {
       while (!signal.aborted) {
-        if (!this.api) {
-          // Session expired mid-run; wait for a fresh credential.
-          await this.ensureReady(signal);
-          if (signal.aborted) break;
-        }
-
-        let resp: GetUpdatesResp;
-        try {
-          resp = await this.api!.getUpdates(this.cursor, nextTimeoutMs);
-        } catch (err) {
-          if (signal.aborted) break;
-          if (err instanceof LongPollTimeoutError) {
-            // Idle, no news — but the server did not actually respond, so do
-            // NOT refresh liveness. A black-holed server accrues staleness.
-            continue;
-          }
-          await this.onPollError(err, signal);
-          nextTimeoutMs = this.config.longPollTimeoutMs;
-          continue;
-        }
-
-        if (resp.longpolling_timeout_ms && resp.longpolling_timeout_ms > 0) {
-          // Keep the client abort comfortably above the server's hold time so
-          // a healthy long-poll never trips the timeout path.
-          nextTimeoutMs = resp.longpolling_timeout_ms + 5_000;
-        }
-
-        // An error body (getUpdates does NOT throw on ret/errcode) is NOT a
-        // healthy poll — mark liveness only after the error checks below, so a
-        // line returning application errors forever accrues staleness and
-        // trips the wedge/backoff paths instead of reading "ready".
-        const apiError =
-          (resp.ret != null && resp.ret !== 0) ||
-          (resp.errcode != null && resp.errcode !== 0);
-        if (apiError) {
-          if (
-            resp.errcode === SESSION_EXPIRED_ERRCODE ||
-            resp.ret === SESSION_EXPIRED_ERRCODE
-          ) {
-            await this.onSessionExpired();
-            nextTimeoutMs = this.config.longPollTimeoutMs;
-            continue;
-          }
-          await this.onPollError(
-            new Error(
-              `getUpdates ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg ?? ""}`,
-            ),
-            signal,
+        await this.reconcileSessions(emit, signal);
+        if (!startupSweepDone && !this.config.shadow && this.sessions.size > 0) {
+          startupSweepDone = true;
+          await this.sweepUnacked(emit).catch((err) =>
+            this.log(`startup sweep failed: ${errMessage(err)}`),
           );
-          continue;
         }
-
-        // A genuine ret==0/errcode==0 response — refresh liveness even if empty.
-        this.markHealthy();
-
-        try {
-          await this.processBatch(resp, emit);
-          this.consecutiveErrors = 0;
-        } catch (err) {
-          await this.onClaimError(err, signal);
-          // A claim/emit failure can strand already-claimed rows past the
-          // advanced cursor (server won't re-deliver them). Re-drive the
-          // unacked backlog so recovery does not wait for a process restart.
-          if (!this.config.shadow) {
-            await this.sweepUnacked(emit).catch(() => {});
-          }
-        }
+        await delay(Math.min(this.config.credentialPollMs, 5_000), signal);
       }
     } finally {
       if (reemitTimer) clearInterval(reemitTimer);
+      await this.stopAllSessions();
     }
   }
 
-  /** Block until credentials exist and the API client is constructed. */
-  private async ensureReady(signal: AbortSignal): Promise<void> {
-    // Load a persisted cursor once. A transient store failure must not kill the
-    // loop (that would permanently strand inbound); retry after a delay.
-    while (!this.cursor && !signal.aborted) {
-      try {
-        this.cursor = (await this.config.store.getCursor()) ?? "";
-        break;
-      } catch (err) {
-        this.sessionState = "down";
-        this.lastError = `store.getCursor failed: ${errMessage(err)}`;
-        this.log(this.lastError);
-        await delay(this.config.credentialPollMs, signal);
+  private async loadCredentials(): Promise<IlinkCredentials[]> {
+    if (typeof this.config.store.listCredentials === "function") {
+      return this.config.store.listCredentials();
+    }
+    const one = await this.config.store.getCredentials();
+    return one ? [one] : [];
+  }
+
+  private async reconcileSessions(
+    emit: EmitFn,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let credsList: IlinkCredentials[];
+    try {
+      credsList = await this.loadCredentials();
+    } catch (err) {
+      this.sessionState = "down";
+      this.lastError = `store.listCredentials failed: ${errMessage(err)}`;
+      this.log(this.lastError);
+      return;
+    }
+
+    const seen = new Set<string>();
+    if (credsList.length === 0) {
+      this.sessionState = "down";
+      this.lastError = "no credentials";
+      if (!this.noCredentialsLogged) {
+        this.noCredentialsLogged = true;
+        this.log("WeChat disabled: no iLink credentials. Run the QR login flow to enable.");
+      }
+    } else {
+      this.noCredentialsLogged = false;
+    }
+
+    for (const creds of credsList) {
+      const credentialKey = credentialKeyForCredentials(creds);
+      seen.add(credentialKey);
+      if (!creds.botToken || !creds.accountId) continue;
+
+      const existing = this.sessions.get(credentialKey);
+      if (existing && existing.currentToken === creds.botToken) continue;
+      if (existing) await this.stopSession(existing);
+      this.startSession(credentialKey, creds, emit, signal);
+    }
+
+    for (const [key, session] of [...this.sessions]) {
+      if (!seen.has(key)) {
+        await this.stopSession(session);
+        this.sessions.delete(key);
       }
     }
+  }
+
+  private startSession(
+    credentialKey: string,
+    creds: IlinkCredentials,
+    emit: EmitFn,
+    parentSignal: AbortSignal,
+  ): void {
+    const session: RuntimeSession = {
+      credentialKey,
+      accountId: normalizeAccountId(creds.accountId),
+      userId: creds.userId,
+      currentToken: creds.botToken,
+      api: new ApiClient({
+        baseUrl: this.config.baseUrl ?? creds.baseUrl,
+        cdnBaseUrl: this.config.cdnBaseUrl,
+        token: creds.botToken,
+      }),
+      cursor: "",
+      contextTokens: new Map(),
+      sessionState: "starting",
+      startedAt: Date.now(),
+      lastRealResponseAt: null,
+      lastPollAt: null,
+      consecutiveErrors: 0,
+      lastError: null,
+      lastHeartbeatLoggedAt: 0,
+      lastSend: 0,
+      sendChain: Promise.resolve(),
+      controller: new AbortController(),
+      loopDone: Promise.resolve(),
+    };
+
+    const abort = () => session.controller.abort();
+    parentSignal.addEventListener("abort", abort, { once: true });
+    session.removeParentAbort = () => parentSignal.removeEventListener("abort", abort);
+    if (parentSignal.aborted) session.controller.abort();
+
+    this.sessions.set(credentialKey, session);
+    session.loopDone = this.runSession(session, emit, session.controller.signal).catch(
+      (err) => {
+        if (session.controller.signal.aborted) return;
+        session.sessionState = "down";
+        session.lastError = errMessage(err);
+        this.lastError = session.lastError;
+        this.log(`session ${credentialKey} stopped unexpectedly: ${session.lastError}`);
+      },
+    );
+  }
+
+  private async stopSession(session: RuntimeSession): Promise<void> {
+    session.controller.abort();
+    session.removeParentAbort?.();
+    await session.loopDone.catch(() => {});
+  }
+
+  private async stopAllSessions(): Promise<void> {
+    const sessions = [...this.sessions.values()];
+    for (const session of sessions) session.controller.abort();
+    await Promise.all(sessions.map((session) => this.stopSession(session)));
+    this.sessions.clear();
+  }
+
+  private async runSession(
+    session: RuntimeSession,
+    emit: EmitFn,
+    signal: AbortSignal,
+  ): Promise<void> {
+    await this.loadCursor(session, signal);
+    let nextTimeoutMs = this.config.longPollTimeoutMs;
+
     while (!signal.aborted) {
-      let creds;
+      if (!session.api) return;
+
+      let resp: GetUpdatesResp;
       try {
-        creds = await this.config.store.getCredentials();
+        resp = await session.api.getUpdates(session.cursor, nextTimeoutMs);
       } catch (err) {
-        this.sessionState = "down";
-        this.lastError = `store.getCredentials failed: ${errMessage(err)}`;
-        this.log(this.lastError);
-        await delay(this.config.credentialPollMs, signal);
+        if (signal.aborted) break;
+        if (err instanceof LongPollTimeoutError) continue;
+        await this.onPollError(session, err, signal);
+        nextTimeoutMs = this.config.longPollTimeoutMs;
         continue;
       }
-      const usable =
-        creds?.botToken &&
-        creds.accountId &&
-        creds.botToken !== this.expiredToken;
-      if (usable) {
-        if (creds!.botToken !== this.currentToken) {
-          this.api = new ApiClient({
-            baseUrl: this.config.baseUrl ?? creds!.baseUrl,
-            cdnBaseUrl: this.config.cdnBaseUrl,
-            token: creds!.botToken,
-          });
-          this.currentToken = creds!.botToken;
-          this.accountId = normalizeAccountId(creds!.accountId!);
-          this.expiredToken = undefined;
-        }
-        if (this.sessionState !== "starting") this.sessionState = "ready";
-        return;
+
+      if (resp.longpolling_timeout_ms && resp.longpolling_timeout_ms > 0) {
+        nextTimeoutMs = resp.longpolling_timeout_ms + 5_000;
       }
-      // Preserve "expired" (needs a human re-login) rather than masking it as a
-      // generic "down".
-      if (this.sessionState !== "expired") this.sessionState = "down";
-      this.lastError = creds?.botToken ? "credentials expired" : "no credentials";
-      this.log(
-        creds?.botToken
-          ? "WeChat session expired: waiting for a fresh QR login (re-run the login flow)."
-          : "WeChat disabled: no iLink credentials. Run the QR login flow to enable.",
-      );
-      await delay(this.config.credentialPollMs, signal);
+
+      const apiError =
+        (resp.ret != null && resp.ret !== 0) ||
+        (resp.errcode != null && resp.errcode !== 0);
+      if (apiError) {
+        if (
+          resp.errcode === SESSION_EXPIRED_ERRCODE ||
+          resp.ret === SESSION_EXPIRED_ERRCODE
+        ) {
+          await this.onSessionExpired(session);
+          return;
+        }
+        await this.onPollError(
+          session,
+          new Error(
+            `getUpdates ret=${resp.ret} errcode=${resp.errcode} errmsg=${resp.errmsg ?? ""}`,
+          ),
+          signal,
+        );
+        continue;
+      }
+
+      this.markHealthy(session);
+
+      try {
+        await this.processBatch(session, resp, emit);
+        session.consecutiveErrors = 0;
+      } catch (err) {
+        await this.onClaimError(session, err, signal);
+        if (!this.config.shadow) {
+          await this.sweepUnacked(emit).catch(() => {});
+        }
+      }
     }
   }
 
-  // -----------------------------------------------------------------------
-  // Batch processing (the claim-before-emit core)
-  // -----------------------------------------------------------------------
+  private async loadCursor(
+    session: RuntimeSession,
+    signal: AbortSignal,
+  ): Promise<void> {
+    while (!signal.aborted) {
+      try {
+        session.cursor =
+          (await this.config.store.getCursor(session.credentialKey)) ?? "";
+        return;
+      } catch (err) {
+        session.sessionState = "down";
+        session.lastError = `store.getCursor(${session.credentialKey}) failed: ${errMessage(err)}`;
+        this.lastError = session.lastError;
+        this.log(session.lastError);
+        await delay(this.config.credentialPollMs, signal);
+      }
+    }
+  }
 
   private async processBatch(
+    session: RuntimeSession,
     resp: GetUpdatesResp,
     emit: EmitFn,
   ): Promise<void> {
@@ -308,57 +414,77 @@ export class IlinkRuntime {
       if (msg.from_user_id && msg.context_token) {
         contextTokens[msg.from_user_id] = msg.context_token;
       }
-      const key = deterministicMessageKey(msg);
+      const key = deterministicMessageKey(msg, session.credentialKey);
       const verdict = filterInbound(msg);
       if (verdict.accept) {
-        accepted.push({ key, message: msg });
+        accepted.push({ credentialKey: session.credentialKey, key, message: msg });
       } else {
         filtered.push({ key, reason: verdict.reason });
       }
     }
 
-    // Only advance the cursor when the server gave us a fresh, non-empty one.
     const newCursor =
       resp.get_updates_buf && resp.get_updates_buf !== ""
         ? resp.get_updates_buf
-        : this.cursor;
+        : session.cursor;
 
-    const batch: ClaimBatch = { accepted, filtered, cursor: newCursor, contextTokens };
+    const batch: ClaimBatch = {
+      credentialKey: session.credentialKey,
+      accepted,
+      filtered,
+      cursor: newCursor,
+      contextTokens,
+    };
     const { freshKeys } = await this.config.store.claimBatch(batch);
 
-    // Commit succeeded — safe to advance in-memory state now.
-    this.cursor = newCursor;
+    session.cursor = newCursor;
     for (const [userId, token] of Object.entries(contextTokens)) {
-      this.contextTokens.set(userId, token);
+      session.contextTokens.set(userId, token);
     }
     for (const f of filtered) {
       this.filterCounters[f.reason] = (this.filterCounters[f.reason] ?? 0) + 1;
     }
 
-    if (this.config.shadow) return; // capture only
+    if (this.config.shadow) return;
 
     const fresh = new Set(freshKeys);
     for (const item of accepted) {
-      if (!fresh.has(item.key)) continue; // already emitted in a prior life
+      if (!fresh.has(item.key)) continue;
       await this.emitClaimed(item, emit);
     }
   }
 
-  /** Build a record for a claimed message and emit it; ack no-op content. */
   private async emitClaimed(item: ClaimedMessage, emit: EmitFn): Promise<void> {
-    const content = this.toContent(item.message);
+    const credentialKey =
+      item.credentialKey ?? this.credentialKeyFromMessageKey(item.key);
+    const session = credentialKey
+      ? this.sessions.get(credentialKey)
+      : this.onlyReadySession();
+    if (!session) {
+      this.log(
+        `claimed message ${item.key} is waiting for credential ${credentialKey ?? "(unknown)"}`,
+      );
+      return;
+    }
+
+    const content = this.toContent(item.message, session);
     if (!content) {
-      // Passed the filter but yielded nothing renderable — mark handled so it
-      // is not re-swept forever.
       await this.config.store.ackDispatched(item.key).catch(() => {});
       return;
     }
-    await emit(this.toRecord(item.key, item.message, content));
+    await emit(this.toRecord(item.key, item.message, content, session.credentialKey));
   }
 
-  private toContent(msg: WeixinMessage): Content | null {
+  private credentialKeyFromMessageKey(key: string): string | null {
+    if (!key.startsWith("ilink:")) return null;
+    const parts = key.split(":");
+    if (parts.length < 5) return null;
+    return decodeAddressPart(parts[1]!);
+  }
+
+  private toContent(msg: WeixinMessage, session: RuntimeSession): Content | null {
     return messageToContent(msg, {
-      cdnBaseUrl: this.api?.cdnBaseUrl ?? this.config.cdnBaseUrl ?? "",
+      cdnBaseUrl: session.api?.cdnBaseUrl ?? this.config.cdnBaseUrl ?? "",
       mediaTimeoutMs: this.config.mediaTimeoutMs,
       maxMediaBytes: this.config.maxMediaBytes,
     });
@@ -368,26 +494,22 @@ export class IlinkRuntime {
     key: string,
     msg: WeixinMessage,
     content: Content,
+    credentialKey: string,
   ): IlinkInbound {
     const fromUserId = msg.from_user_id ?? "unknown";
+    const address = scopedUserAddress(credentialKey, fromUserId);
     return {
       id: key,
       content,
-      sender: { id: fromUserId },
-      space: { id: fromUserId, lineRef: this.config.lineRef },
+      sender: { id: address },
+      space: { id: address, lineRef: this.config.lineRef, credentialKey },
       timestamp: new Date(msg.create_time_ms ?? Date.now()),
       fromUserId,
+      credentialKey,
       msgType: msg.message_type ?? 0,
     };
   }
 
-  /**
-   * Re-emit claimed-but-unacked rows (crash recovery / wedge safety net).
-   * Pages through the ENTIRE backlog via keyset pagination so a backlog larger
-   * than one page — or a poison head that never acks — cannot hide the tail.
-   * Guarded so overlapping invocations (periodic timer + on-failure) don't pile
-   * up concurrent full sweeps.
-   */
   private async sweepUnacked(emit: EmitFn): Promise<void> {
     if (this.sweeping) return;
     this.sweeping = true;
@@ -408,109 +530,168 @@ export class IlinkRuntime {
     }
   }
 
-  // -----------------------------------------------------------------------
-  // Health transitions
-  // -----------------------------------------------------------------------
-
-  private markHealthy(): void {
+  private markHealthy(session: RuntimeSession): void {
     const now = Date.now();
-    this.lastRealResponseAt = now;
-    this.lastPollAt = now;
-    this.consecutiveErrors = 0;
-    this.lastError = null;
-    if (this.sessionState !== "ready") {
-      this.sessionState = "ready";
-      if (now - this.lastHeartbeatLoggedAt > HEARTBEAT_MIN_INTERVAL_MS) {
-        this.lastHeartbeatLoggedAt = now;
-        this.log(`session ready (line=${this.config.lineRef})`);
+    session.lastRealResponseAt = now;
+    session.lastPollAt = now;
+    session.consecutiveErrors = 0;
+    session.lastError = null;
+    if (session.sessionState !== "ready") {
+      session.sessionState = "ready";
+      if (now - session.lastHeartbeatLoggedAt > HEARTBEAT_MIN_INTERVAL_MS) {
+        session.lastHeartbeatLoggedAt = now;
+        this.log(
+          `session ready (line=${this.config.lineRef}, credential=${session.credentialKey})`,
+        );
       }
     }
+    this.sessionState = "ready";
+    this.lastError = null;
   }
 
-  private async onPollError(err: unknown, signal: AbortSignal): Promise<void> {
-    this.consecutiveErrors++;
-    this.lastError = errMessage(err);
-    this.log(`poll failed (${this.consecutiveErrors}): ${this.lastError}`);
-    this.checkWedge();
+  private async onPollError(
+    session: RuntimeSession,
+    err: unknown,
+    signal: AbortSignal,
+  ): Promise<void> {
+    session.consecutiveErrors++;
+    session.lastError = errMessage(err);
+    this.lastError = session.lastError;
+    this.log(
+      `poll failed (${session.credentialKey}, ${session.consecutiveErrors}): ${session.lastError}`,
+    );
+    this.checkWedge(session);
     await delay(
-      this.consecutiveErrors >= MAX_CONSECUTIVE_BEFORE_BACKOFF
+      session.consecutiveErrors >= MAX_CONSECUTIVE_BEFORE_BACKOFF
         ? BACKOFF_DELAY_MS
         : RETRY_DELAY_MS,
       signal,
     );
   }
 
-  private async onClaimError(err: unknown, signal: AbortSignal): Promise<void> {
-    this.consecutiveErrors++;
-    this.lastError = `claim/emit: ${errMessage(err)}`;
-    this.log(`claim/emit failed (${this.consecutiveErrors}): ${errMessage(err)}`);
-    this.checkWedge();
+  private async onClaimError(
+    session: RuntimeSession,
+    err: unknown,
+    signal: AbortSignal,
+  ): Promise<void> {
+    session.consecutiveErrors++;
+    session.lastError = `claim/emit: ${errMessage(err)}`;
+    this.lastError = session.lastError;
+    this.log(
+      `claim/emit failed (${session.credentialKey}, ${session.consecutiveErrors}): ${errMessage(err)}`,
+    );
+    this.checkWedge(session);
     await delay(RETRY_DELAY_MS, signal);
   }
 
-  private checkWedge(): void {
-    if (this.consecutiveErrors === this.config.wedgeThreshold) {
-      this.sessionState = "down";
+  private checkWedge(session: RuntimeSession): void {
+    if (session.consecutiveErrors === this.config.wedgeThreshold) {
+      session.sessionState = "down";
       this.log(
-        `WEDGE ALERT: ${this.consecutiveErrors} consecutive failures on line ` +
-          `${this.config.lineRef}. Marking session down; operator attention required.`,
+        `WEDGE ALERT: ${session.consecutiveErrors} consecutive failures on line ` +
+          `${this.config.lineRef} credential ${session.credentialKey}. ` +
+          "Marking session down; operator attention required.",
       );
     }
   }
 
-  private async onSessionExpired(): Promise<void> {
-    this.sessionState = "expired";
-    this.lastError = "session expired (-14)";
+  private async onSessionExpired(session: RuntimeSession): Promise<void> {
+    session.sessionState = "expired";
+    session.lastError = "session expired (-14)";
+    this.lastError = session.lastError;
     this.log(
-      "SESSION EXPIRED (-14): the iLink bot session is dead. Re-login required " +
-        "(a fresh QR scan). Provider marked down; polling paused.",
+      `SESSION EXPIRED (-14): iLink credential ${session.credentialKey} is dead. ` +
+        "Re-login required for that scanner; polling paused for this session.",
     );
-    // Drop the client and remember the dead token so ensureReady waits for a
-    // genuinely new credential instead of re-adopting the expired one.
-    this.expiredToken = this.currentToken;
-    this.api = null;
+    session.api = null;
   }
 
-  // -----------------------------------------------------------------------
-  // Send (used by the provider send slot)
-  // -----------------------------------------------------------------------
+  private onlyReadySession(): RuntimeSession | null {
+    const now = Date.now();
+    const ready = [...this.sessions.values()].filter(
+      (session) =>
+        session.api && this.sessionSnapshot(session, now).sessionState === "ready",
+    );
+    return ready.length === 1 ? ready[0]! : null;
+  }
 
-  private async resolveToken(userId: string): Promise<string> {
-    const cached = this.contextTokens.get(userId);
+  private sessionSnapshot(
+    session: RuntimeSession,
+    now: number,
+  ): IlinkSessionHealth {
+    const cursorAgeMs =
+      session.lastRealResponseAt == null ? null : now - session.lastRealResponseAt;
+    let sessionState = session.sessionState;
+    if (
+      sessionState === "ready" &&
+      cursorAgeMs != null &&
+      cursorAgeMs > this.config.stalenessMs
+    ) {
+      sessionState = "down";
+    } else if (
+      sessionState === "starting" &&
+      now - session.startedAt > this.config.stalenessMs
+    ) {
+      sessionState = "down";
+    }
+    return {
+      credentialKey: session.credentialKey,
+      accountId: session.accountId,
+      userId: session.userId ?? null,
+      sessionState,
+      cursorAgeMs,
+      lastPollAt: session.lastPollAt,
+      consecutiveErrors: session.consecutiveErrors,
+      lastError: session.lastError,
+    };
+  }
+
+  private async resolveToken(
+    session: RuntimeSession,
+    userId: string,
+  ): Promise<string> {
+    const cached = session.contextTokens.get(userId);
     if (cached) return cached;
-    const stored = await this.config.store.getContextToken(userId);
+    const stored = await this.config.store.getContextToken(
+      userId,
+      session.credentialKey,
+    );
     if (stored) {
-      this.contextTokens.set(userId, stored);
+      session.contextTokens.set(userId, stored);
       return stored;
     }
     throw new ContextTokenMissingError(userId);
   }
 
-  private pace(): Promise<void> {
-    const run = this.sendChain.then(async () => {
-      const wait = Math.max(0, this.lastSend + this.config.sendPacingMs - Date.now());
+  private pace(session: RuntimeSession): Promise<void> {
+    const run = session.sendChain.then(async () => {
+      const wait = Math.max(
+        0,
+        session.lastSend + this.config.sendPacingMs - Date.now(),
+      );
       if (wait > 0) await delay(wait);
-      this.lastSend = Date.now();
+      session.lastSend = Date.now();
     });
-    this.sendChain = run.catch(() => {});
+    session.sendChain = run.catch(() => {});
     return run;
   }
 
   async send(toUserId: string, content: Content): Promise<string> {
-    // Capture the client up front: `this.api` can be nulled by a concurrent
-    // session expiry while this call awaits, and a stale local reference gives
-    // a clean error instead of a null-deref.
-    const api = this.api;
-    if (!api) {
-      throw new Error("WeChat iLink session not ready (no active credentials).");
+    const target = parseScopedUserAddress(toUserId);
+    const session = target.credentialKey
+      ? this.sessions.get(target.credentialKey)
+      : this.onlyReadySession();
+    if (!session?.api) {
+      throw new Error(
+        target.credentialKey
+          ? `WeChat iLink session not ready for credential ${target.credentialKey}.`
+          : "WeChat iLink target is not session-scoped and no single ready session exists.",
+      );
     }
-    await this.pace();
-    // Token resolution is deferred into deliverContent so that unsupported
-    // content (e.g. a reaction) throws UnsupportedError — which Spectrum core
-    // warn-swallows — BEFORE a missing token would throw the non-swallowed
-    // ContextTokenMissingError.
-    return deliverContent(api, toUserId, content, () =>
-      this.resolveToken(toUserId),
+
+    await this.pace(session);
+    return deliverContent(session.api, target.userId, content, () =>
+      this.resolveToken(session, target.userId),
     );
   }
 
@@ -526,35 +707,47 @@ export class IlinkRuntime {
     } catch {
       /* best-effort */
     }
+
     const now = Date.now();
-    const cursorAgeMs =
-      this.lastRealResponseAt == null ? null : now - this.lastRealResponseAt;
-    // Overlay staleness so a hung line reads down without a timer, in both
-    // states that have no fresh response to measure against:
-    //  - "ready" but no server response for longer than stalenessMs, and
-    //  - "starting" that never got a first response (measured from startedAt).
-    let sessionState = this.sessionState;
-    if (
-      sessionState === "ready" &&
-      cursorAgeMs != null &&
-      cursorAgeMs > this.config.stalenessMs
-    ) {
-      sessionState = "down";
-    } else if (
-      sessionState === "starting" &&
-      this.startedAt > 0 &&
-      now - this.startedAt > this.config.stalenessMs
-    ) {
-      sessionState = "down";
+    const sessions = [...this.sessions.values()].map((session) =>
+      this.sessionSnapshot(session, now),
+    );
+    const ready = sessions.filter((session) => session.sessionState === "ready");
+    const starting = sessions.filter(
+      (session) => session.sessionState === "starting",
+    );
+    let sessionState: SessionState = "down";
+    if (ready.length > 0) sessionState = "ready";
+    else if (starting.length > 0) sessionState = "starting";
+    else if (sessions.some((session) => session.sessionState === "expired")) {
+      sessionState = "expired";
     }
+
+    const ages = sessions
+      .map((session) => session.cursorAgeMs)
+      .filter((value): value is number => value != null);
+    const polls = sessions
+      .map((session) => session.lastPollAt)
+      .filter((value): value is number => value != null);
+    const lastError =
+      sessions.find((session) => session.sessionState !== "ready" && session.lastError)
+        ?.lastError ?? this.lastError;
+
+    this.sessionState = sessionState;
+    this.lastError = lastError;
+
     return {
       sessionState,
-      cursorAgeMs,
-      lastPollAt: this.lastPollAt,
-      consecutiveErrors: this.consecutiveErrors,
+      cursorAgeMs: ages.length ? Math.min(...ages) : null,
+      lastPollAt: polls.length ? Math.max(...polls) : null,
+      consecutiveErrors: sessions.reduce(
+        (max, session) => Math.max(max, session.consecutiveErrors),
+        0,
+      ),
       filterCounters: { ...this.filterCounters },
       pendingCount,
-      lastError: this.lastError,
+      lastError,
+      sessions,
     };
   }
 }

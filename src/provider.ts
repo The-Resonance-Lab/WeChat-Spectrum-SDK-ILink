@@ -41,11 +41,12 @@ export const wechatIlink = definePlatform("WeChatIlink", {
   message: {
     schema: z.object({
       fromUserId: z.string().optional(),
+      credentialKey: z.string().optional(),
       msgType: z.number().optional(),
     }),
   },
   space: {
-    schema: z.object({ lineRef: z.string() }),
+    schema: z.object({ lineRef: z.string(), credentialKey: z.string().optional() }),
     get: async ({ input, config }) => ({ id: input.id, lineRef: config.lineRef }),
     create: async ({ input, config }) => {
       const target = input.users[0];
