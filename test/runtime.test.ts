@@ -176,6 +176,7 @@ describe("IlinkRuntime", () => {
     // Server reports the session is dead.
     server.pushUpdate({ errcode: -14 });
     await waitFor(async () => (await runtime!.healthSnapshot()).sessionState === "expired");
+    await waitFor(async () => (await store.listCredentials()).length === 0);
 
     // It must not keep hammering the dead token; new inbound is ignored until
     // a fresh credential appears.
@@ -199,6 +200,43 @@ describe("IlinkRuntime", () => {
       { timeoutMs: 6000 },
     );
     expect((await runtime.healthSnapshot()).sessionState).toBe("ready");
+  });
+
+  it("revokes credentials when outbound send discovers session expiry", async () => {
+    const { server, store, runtime, records } = await boot();
+    server.pushUpdate({ msgs: [userText("seed")], get_updates_buf: "c1" });
+    await waitFor(() => records.length === 1); // seeds the context token for u1
+
+    server.sendRet = -14;
+    await expect(
+      runtime.send("u1", { type: "text", text: "reply" } as never),
+    ).rejects.toMatchObject({ name: "SessionExpiredError" });
+    expect(await store.listCredentials()).toHaveLength(0);
+    expect((await runtime.healthSnapshot()).sessionState).toBe("expired");
+  });
+
+  it("revokes credentials when getconfig discovers typing session expiry", async () => {
+    const { server, store, runtime } = await boot();
+    await waitFor(async () => (await runtime.healthSnapshot()).sessionState === "ready");
+
+    server.configRet = -14;
+    await expect(runtime.sendTyping("u1", "start")).rejects.toMatchObject({
+      name: "SessionExpiredError",
+    });
+    expect(await store.listCredentials()).toHaveLength(0);
+    expect((await runtime.healthSnapshot()).sessionState).toBe("expired");
+  });
+
+  it("revokes credentials when sendtyping discovers session expiry", async () => {
+    const { server, store, runtime } = await boot();
+    await waitFor(async () => (await runtime.healthSnapshot()).sessionState === "ready");
+
+    server.typingRet = -14;
+    await expect(runtime.sendTyping("u1", "start")).rejects.toMatchObject({
+      name: "SessionExpiredError",
+    });
+    expect(await store.listCredentials()).toHaveLength(0);
+    expect((await runtime.healthSnapshot()).sessionState).toBe("expired");
   });
 
   it("throws ContextTokenMissingError when replying to an unknown user", async () => {
