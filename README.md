@@ -113,6 +113,11 @@ restart.
   server-side rejections (`ret != 0`) surface as thrown errors instead of silent
   success; a missing context token throws `ContextTokenMissingError` (a plain
   error, so a queue can defer it — `UnsupportedError` would be swallowed by core).
+- **Control content:** Spectrum `typing("start")` / `typing("stop")` maps to
+  WeChat's native iLink `sendtyping` indicator. The runtime fetches the required
+  `typing_ticket` through `getconfig`, includes the otherwise-undocumented
+  `ilink_user_id`, and caches each ticket per scanner/contact for 20 hours.
+  Spectrum `read` content remains a no-op because iLink does not expose it.
 - **Health:** derived from poll recency (`healthSnapshot` action); session expiry
   (`-14`) marks only that credential down and heals when that scanner refreshes
   credentials — no redeploy needed.

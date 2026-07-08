@@ -39,8 +39,11 @@ const RETRY_DELAY_MS = 2_000;
 const BACKOFF_DELAY_MS = 30_000;
 const MAX_CONSECUTIVE_BEFORE_BACKOFF = 3;
 const HEARTBEAT_MIN_INTERVAL_MS = 15_000;
+const TYPING_TICKET_TTL_MS = 20 * 60 * 60 * 1000;
 
 type EmitFn = (record: IlinkInbound) => Promise<void>;
+
+type TypingState = "start" | "stop";
 
 interface RuntimeSession {
   credentialKey: string;
@@ -50,6 +53,7 @@ interface RuntimeSession {
   api: ApiClient | null;
   cursor: string;
   contextTokens: Map<string, string>;
+  typingTickets: Map<string, { ticket: string; expiresAt: number }>;
   sessionState: SessionState;
   startedAt: number;
   lastRealResponseAt: number | null;
@@ -276,6 +280,7 @@ export class IlinkRuntime {
       }),
       cursor: "",
       contextTokens: new Map(),
+      typingTickets: new Map(),
       sessionState: "starting",
       startedAt: Date.now(),
       lastRealResponseAt: null,
@@ -663,6 +668,25 @@ export class IlinkRuntime {
     throw new ContextTokenMissingError(userId);
   }
 
+  private async resolveTypingTicket(
+    session: RuntimeSession,
+    userId: string,
+  ): Promise<string | null> {
+    const cached = session.typingTickets.get(userId);
+    if (cached && cached.expiresAt > Date.now()) return cached.ticket;
+    if (!session.api) return null;
+
+    const config = await session.api.getConfig(userId);
+    const ticket = config.typing_ticket?.trim();
+    if (!ticket) return null;
+
+    session.typingTickets.set(userId, {
+      ticket,
+      expiresAt: Date.now() + TYPING_TICKET_TTL_MS,
+    });
+    return ticket;
+  }
+
   private pace(session: RuntimeSession): Promise<void> {
     const run = session.sendChain.then(async () => {
       const wait = Math.max(
@@ -693,6 +717,31 @@ export class IlinkRuntime {
     return deliverContent(session.api, target.userId, content, () =>
       this.resolveToken(session, target.userId),
     );
+  }
+
+  async sendTyping(toUserId: string, state: TypingState): Promise<void> {
+    const target = parseScopedUserAddress(toUserId);
+    const session = target.credentialKey
+      ? this.sessions.get(target.credentialKey)
+      : this.onlyReadySession();
+    if (!session?.api) {
+      throw new Error(
+        target.credentialKey
+          ? `WeChat iLink session not ready for credential ${target.credentialKey}.`
+          : "WeChat iLink target is not session-scoped and no single ready session exists.",
+      );
+    }
+
+    await this.pace(session);
+    const ticket = await this.resolveTypingTicket(session, target.userId);
+    if (!ticket) return;
+
+    await session.api.sendTyping({
+      ilink_user_id: target.userId,
+      to_user_id: target.userId,
+      typing_ticket: ticket,
+      command: state === "stop" ? 2 : 1,
+    });
   }
 
   /** Called out-of-band by the app after a message is durably handled. */

@@ -334,13 +334,15 @@ export class WeChatClient extends EventEmitter {
     typingTicket: string,
     status: "typing" | "cancel" = "typing",
   ): Promise<void> {
+    const command =
+      status === "typing"
+        ? TypingStatus.TYPING
+        : TypingStatus.CANCEL;
     const req: SendTypingReq = {
       ilink_user_id: userId,
+      to_user_id: userId,
       typing_ticket: typingTicket,
-      status:
-        status === "typing"
-          ? TypingStatus.TYPING
-          : TypingStatus.CANCEL,
+      command,
     };
     await this.api.sendTyping(req);
   }
