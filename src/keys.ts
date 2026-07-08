@@ -38,7 +38,7 @@ function contentFingerprint(msg: WeixinMessage): string {
 
 /**
  * Derive the deterministic dedupe key. Tiers, in order of preference:
- *   ilink:{user}:s:{seq}
+ *   ilink:{user}:s:{seq}:{create_time_ms}:{sha1(content)}
  *   ilink:{user}:m:{message_id}
  *   ilink:{user}:c:{client_id}
  *   ilink:{user}:f:{create_time_ms}:{sha1(content)}
@@ -51,7 +51,10 @@ export function deterministicMessageKey(
   const prefix = credentialKey
     ? `ilink:${encodeAddressPart(credentialKey)}:${user}`
     : `ilink:${user}`;
-  if (msg.seq != null) return `${prefix}:s:${msg.seq}`;
+  if (msg.seq != null) {
+    const ts = msg.create_time_ms ?? 0;
+    return `${prefix}:s:${msg.seq}:${ts}:${contentFingerprint(msg)}`;
+  }
   if (msg.message_id != null) return `${prefix}:m:${msg.message_id}`;
   if (msg.client_id) return `${prefix}:c:${msg.client_id}`;
   const ts = msg.create_time_ms ?? 0;

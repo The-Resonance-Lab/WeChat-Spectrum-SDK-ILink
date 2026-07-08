@@ -8,7 +8,11 @@
  */
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import type { GetUpdatesResp, SendMessageReq } from "../src/index.js";
+import type { GetConfigReq, SendTypingReq } from "../src/ilink/api/types.js";
+import type {
+  GetUpdatesResp,
+  SendMessageReq,
+} from "../src/index.js";
 
 const SERVER_HOLD_MS = 120;
 
@@ -18,6 +22,10 @@ export class FakeIlinkServer {
 
   /** Recorded sendmessage request bodies. */
   readonly sends: SendMessageReq[] = [];
+  /** Recorded getconfig request bodies. */
+  readonly configs: GetConfigReq[] = [];
+  /** Recorded sendtyping request bodies. */
+  readonly typings: SendTypingReq[] = [];
   /** When nonzero, sendmessage responds with this `ret` (P1 path). */
   sendRet = 0;
   /** When nonzero, sendmessage responds with this `errcode` (P1 path). */
@@ -98,11 +106,13 @@ export class FakeIlinkServer {
     }
 
     if (url.includes("sendtyping")) {
+      this.typings.push(JSON.parse(body) as SendTypingReq);
       this.json(res, { ret: 0 });
       return;
     }
 
     if (url.includes("getconfig")) {
+      this.configs.push(JSON.parse(body) as GetConfigReq);
       this.json(res, { ret: 0, typing_ticket: "ticket" });
       return;
     }

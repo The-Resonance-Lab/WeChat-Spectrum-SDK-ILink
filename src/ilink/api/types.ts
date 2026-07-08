@@ -269,8 +269,11 @@ export interface GetConfigResp {
 
 export interface SendTypingReq {
   ilink_user_id?: string;
+  to_user_id?: string;
   typing_ticket?: string;
-  /** 1 = typing, 2 = cancel typing */
+  /** 1 = typing, 2 = cancel typing. Current iLink servers expect `command`. */
+  command?: number;
+  /** Older SDKs used `status`; accepted for compatibility with raw callers. */
   status?: number;
   base_info?: BaseInfo;
 }

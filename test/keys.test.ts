@@ -5,13 +5,15 @@ import type { WeixinMessage } from "../src/index.js";
 describe("deterministicMessageKey", () => {
   it("prefers seq, scoped by sender", () => {
     const msg: WeixinMessage = { from_user_id: "alice", seq: 7, message_id: 9 };
-    expect(deterministicMessageKey(msg)).toBe("ilink:alice:s:7");
+    expect(deterministicMessageKey(msg)).toMatch(
+      /^ilink:alice:s:7:0:[0-9a-f]{40}$/,
+    );
   });
 
   it("can additionally scope by credential/session", () => {
     const msg: WeixinMessage = { from_user_id: "alice", seq: 7 };
-    expect(deterministicMessageKey(msg, "scanner-a")).toBe(
-      "ilink:c2Nhbm5lci1h:alice:s:7",
+    expect(deterministicMessageKey(msg, "scanner-a")).toMatch(
+      /^ilink:c2Nhbm5lci1h:alice:s:7:0:[0-9a-f]{40}$/,
     );
   });
 
@@ -51,5 +53,29 @@ describe("deterministicMessageKey", () => {
       item_list: [{ type: MessageItemType.TEXT, text_item: { text: "two" } }],
     });
     expect(one).not.toBe(two);
+  });
+
+  it("does not collide when iLink restarts sequence numbers after relink", () => {
+    const firstSession: WeixinMessage = {
+      from_user_id: "scanner-a",
+      seq: 1,
+      create_time_ms: 1_783_150_000_000,
+      item_list: [{ type: MessageItemType.TEXT, text_item: { text: "hello" } }],
+    };
+    const redelivery = { ...firstSession };
+    const relinkedSession: WeixinMessage = {
+      ...firstSession,
+      create_time_ms: 1_783_160_000_000,
+      item_list: [
+        { type: MessageItemType.TEXT, text_item: { text: "hello again" } },
+      ],
+    };
+
+    expect(deterministicMessageKey(firstSession, "scanner-a")).toBe(
+      deterministicMessageKey(redelivery, "scanner-a"),
+    );
+    expect(deterministicMessageKey(firstSession, "scanner-a")).not.toBe(
+      deterministicMessageKey(relinkedSession, "scanner-a"),
+    );
   });
 });

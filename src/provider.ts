@@ -92,7 +92,11 @@ export const wechatIlink = definePlatform("WeChatIlink", {
   },
   send: async (ctx) => {
     const { content, space } = ctx;
-    if (content.type === "typing" || content.type === "read") {
+    if (content.type === "typing") {
+      await runtimeOf(ctx).sendTyping(space.id, content.state);
+      return;
+    }
+    if (content.type === "read") {
       // Fire-and-forget control content iLink does not expose — no-op.
       return;
     }
