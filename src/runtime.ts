@@ -12,6 +12,7 @@
  */
 import {
   ApiClient,
+  IlinkApiError,
   LongPollTimeoutError,
   normalizeAccountId,
 } from "./ilink/index.js";
@@ -22,6 +23,7 @@ import { deterministicMessageKey } from "./keys.js";
 import { deliverContent } from "./send.js";
 import {
   ContextTokenMissingError,
+  SessionExpiredError,
   type ClaimBatch,
   type ClaimedMessage,
   type HealthSnapshot,
@@ -83,6 +85,10 @@ const delay = (ms: number, signal?: AbortSignal): Promise<void> =>
 
 function errMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function isSessionExpiredError(err: unknown): boolean {
+  return err instanceof IlinkApiError && err.ret === SESSION_EXPIRED_ERRCODE;
 }
 
 function credentialKeyForCredentials(creds: IlinkCredentials): string {
@@ -608,7 +614,30 @@ export class IlinkRuntime {
       `SESSION EXPIRED (-14): iLink credential ${session.credentialKey} is dead. ` +
         "Re-login required for that scanner; polling paused for this session.",
     );
+    if (typeof this.config.store.markCredentialExpired === "function") {
+      try {
+        await this.config.store.markCredentialExpired(
+          session.credentialKey,
+          session.currentToken,
+        );
+      } catch (err) {
+        this.log(
+          `failed to persist expired credential ${session.credentialKey}: ${errMessage(err)}`,
+        );
+      }
+    }
     session.api = null;
+  }
+
+  private async rethrowSessionExpiry(
+    session: RuntimeSession,
+    err: unknown,
+  ): Promise<never> {
+    if (isSessionExpiredError(err)) {
+      await this.onSessionExpired(session);
+      throw new SessionExpiredError();
+    }
+    throw err;
   }
 
   private onlyReadySession(): RuntimeSession | null {
@@ -677,6 +706,9 @@ export class IlinkRuntime {
     if (!session.api) return null;
 
     const config = await session.api.getConfig(userId);
+    if (config.ret != null && config.ret !== 0) {
+      throw new IlinkApiError("getconfig", config.ret, config.errmsg);
+    }
     const ticket = config.typing_ticket?.trim();
     if (!ticket) return null;
 
@@ -714,9 +746,13 @@ export class IlinkRuntime {
     }
 
     await this.pace(session);
-    return deliverContent(session.api, target.userId, content, () =>
-      this.resolveToken(session, target.userId),
-    );
+    try {
+      return await deliverContent(session.api, target.userId, content, () =>
+        this.resolveToken(session, target.userId),
+      );
+    } catch (err) {
+      return this.rethrowSessionExpiry(session, err);
+    }
   }
 
   async sendTyping(toUserId: string, state: TypingState): Promise<void> {
@@ -733,15 +769,19 @@ export class IlinkRuntime {
     }
 
     await this.pace(session);
-    const ticket = await this.resolveTypingTicket(session, target.userId);
-    if (!ticket) return;
+    try {
+      const ticket = await this.resolveTypingTicket(session, target.userId);
+      if (!ticket) return;
 
-    await session.api.sendTyping({
-      ilink_user_id: target.userId,
-      to_user_id: target.userId,
-      typing_ticket: ticket,
-      command: state === "stop" ? 2 : 1,
-    });
+      await session.api.sendTyping({
+        ilink_user_id: target.userId,
+        to_user_id: target.userId,
+        typing_ticket: ticket,
+        command: state === "stop" ? 2 : 1,
+      });
+    } catch (err) {
+      await this.rethrowSessionExpiry(session, err);
+    }
   }
 
   /** Called out-of-band by the app after a message is durably handled. */

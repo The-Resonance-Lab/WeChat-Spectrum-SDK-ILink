@@ -30,6 +30,12 @@ export class FakeIlinkServer {
   sendRet = 0;
   /** When nonzero, sendmessage responds with this `errcode` (P1 path). */
   sendErrcode = 0;
+  /** When nonzero, getconfig responds with this `ret`. */
+  configRet = 0;
+  /** When nonzero, sendtyping responds with this `ret`. */
+  typingRet = 0;
+  /** When nonzero, sendtyping responds with this `errcode`. */
+  typingErrcode = 0;
   /** Count of getUpdates requests served (for pacing assertions). */
   pollCount = 0;
 
@@ -107,13 +113,21 @@ export class FakeIlinkServer {
 
     if (url.includes("sendtyping")) {
       this.typings.push(JSON.parse(body) as SendTypingReq);
-      this.json(res, { ret: 0 });
+      this.json(res, {
+        ret: this.typingRet,
+        errcode: this.typingErrcode,
+        errmsg: this.typingRet || this.typingErrcode ? "rejected" : "",
+      });
       return;
     }
 
     if (url.includes("getconfig")) {
       this.configs.push(JSON.parse(body) as GetConfigReq);
-      this.json(res, { ret: 0, typing_ticket: "ticket" });
+      this.json(res, {
+        ret: this.configRet,
+        errmsg: this.configRet ? "rejected" : "",
+        ...(this.configRet === 0 ? { typing_ticket: "ticket" } : {}),
+      });
       return;
     }
 

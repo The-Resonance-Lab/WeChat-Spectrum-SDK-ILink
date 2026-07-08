@@ -118,6 +118,12 @@ export interface IlinkStateStore {
    */
   listCredentials?(): Promise<IlinkCredentials[]>;
   saveCredentials(creds: IlinkCredentials): Promise<void>;
+  /**
+   * Optional CAS-style expiry hook. Called when iLink returns stale-token
+   * `-14`; implementations should only revoke the row if `botToken` still
+   * matches so an older dying poller cannot revoke a freshly scanned token.
+   */
+  markCredentialExpired?(credentialKey: string, botToken: string): Promise<void>;
 
   /** Load the persisted sync cursor, or null to start fresh. */
   getCursor(credentialKey?: string): Promise<string | null>;

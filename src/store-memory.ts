@@ -57,6 +57,14 @@ export class InMemoryIlinkStateStore implements IlinkStateStore {
     this.credentials.set(credentialKeyForCredentials(creds), creds);
   }
 
+  async markCredentialExpired(
+    credentialKey: string,
+    botToken: string,
+  ): Promise<void> {
+    const current = this.credentials.get(credentialKey);
+    if (current?.botToken === botToken) this.credentials.delete(credentialKey);
+  }
+
   async getCursor(credentialKey = "default"): Promise<string | null> {
     return this.cursors.get(credentialKey) ?? null;
   }

@@ -84,6 +84,7 @@ interface IlinkStateStore {
   listUnacked(limit: number): Promise<ClaimedMessage[]>; // restart-sweep source
   ackDispatched(key: string): Promise<void>;
   getContextToken(userId: string, credentialKey?: string): Promise<string | null>;
+  markCredentialExpired?(credentialKey: string, botToken: string): Promise<void>;
   acquireExclusive?(): Promise<() => Promise<void>>;      // optional single-poller fence
 }
 ```
