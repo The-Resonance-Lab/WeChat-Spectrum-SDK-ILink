@@ -70,6 +70,7 @@ describe("IlinkRuntime", () => {
     const { server, runtime, records } = await boot();
     server.pushUpdate({
       msgs: [
+        userText("scanner echo", { from_user_id: "scanner-a", seq: 600 }),
         userText("bot", { message_type: MessageType.BOT, seq: 601 }),
         userText("partial", { message_state: MessageState.GENERATING, seq: 602 }),
         userText("grp", { group_id: "g@chatroom", seq: 603 }),
@@ -83,7 +84,7 @@ describe("IlinkRuntime", () => {
 
     const health = await runtime.healthSnapshot();
     expect(health.filterCounters).toMatchObject({
-      self_or_bot: 1,
+      self_or_bot: 2,
       partial: 1,
       group_unsupported: 1,
     });
@@ -133,6 +134,39 @@ describe("IlinkRuntime", () => {
 
     await waitFor(() => records.length === 1);
     expect(records[0]!.content).toMatchObject({ text: "recovered" });
+  });
+
+  it("retires already-claimed scanner self-echoes on startup without emitting", async () => {
+    server = new FakeIlinkServer();
+    const baseUrl = await server.start();
+    const store = new InMemoryIlinkStateStore({
+      credentials: {
+        botToken: "t",
+        accountId: "bot@im.bot",
+        baseUrl,
+        userId: "scanner-a",
+      },
+    });
+    await store.claimBatch({
+      credentialKey: "scanner-a",
+      accepted: [
+        {
+          credentialKey: "scanner-a",
+          key: "ilink:c2Nhbm5lci1h:scanner-a:s:1",
+          message: userText("self", { from_user_id: "scanner-a", seq: 1 }),
+        },
+      ],
+      filtered: [],
+      cursor: "c",
+      contextTokens: {},
+    });
+
+    runtime = new IlinkRuntime(config(store));
+    const { emit, records } = collectingEmit();
+    runtime.start(emit, () => {});
+
+    await waitFor(async () => (await store.listUnacked(10)).length === 0);
+    expect(records).toHaveLength(0);
   });
 
   it("shadow mode claims but never emits", async () => {

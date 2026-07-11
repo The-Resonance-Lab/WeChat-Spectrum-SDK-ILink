@@ -68,3 +68,11 @@ the bare `upload_param` the client expected, so **every media send failed** with
 verbatim when present (falling back to building the URL from `upload_param`),
 and to accept either field. Verified end-to-end against a live session.
 **Submitted upstream: photon-hq/wechat-ilink-client#3.**
+
+### P6 — credential-scoped self-echo filtering (`src/filters.ts`, `src/runtime.ts`)
+
+iLink can surface scanner-originated messages with `message_type=USER`; the only
+reliable discriminator is `from_user_id === credentialKey`. Patched the inbound
+filter to reject those rows as `self_or_bot` before they are claimed/emitted.
+The replay path also retires already-claimed self-echo rows by acking them
+without emitting, so old bad rows do not re-enter the app after deploy.

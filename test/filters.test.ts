@@ -31,6 +31,16 @@ describe("filterInbound", () => {
     });
   });
 
+  it("drops scanner self-echoes even when iLink marks them as user messages", () => {
+    expect(filterInbound(msg({ from_user_id: "scanner-a" }), "scanner-a")).toEqual({
+      accept: false,
+      reason: "self_or_bot",
+    });
+    expect(filterInbound(msg({ from_user_id: "u1" }), "scanner-a")).toEqual({
+      accept: true,
+    });
+  });
+
   it("drops streaming partials so the final is not eaten by dedupe", () => {
     expect(
       filterInbound(msg({ message_state: MessageState.GENERATING })),

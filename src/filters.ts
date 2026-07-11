@@ -26,30 +26,36 @@ const SUPPORTED_ITEM_TYPES = new Set<number>([
  * Decide whether an inbound message should reach the agent. Ordered so the
  * cheapest, most decisive checks run first.
  */
-export function filterInbound(msg: WeixinMessage): FilterVerdict {
-  // 1. Only real user messages — never our own bot echoes.
+export function filterInbound(msg: WeixinMessage, credentialKey?: string): FilterVerdict {
+  // 1. iLink can mark scanner-originated echoes as USER; the session credential
+  //    is the reliable discriminator for those rows.
+  if (isCredentialSelfEcho(msg, credentialKey)) {
+    return { accept: false, reason: "self_or_bot" };
+  }
+
+  // 2. Only real user messages — never our own bot echoes.
   if (msg.message_type !== MessageType.USER) {
     return { accept: false, reason: "self_or_bot" };
   }
 
-  // 2. Drop streaming partials: a later FINISH with the same id would be eaten
+  // 3. Drop streaming partials: a later FINISH with the same id would be eaten
   //    by the DB dedupe if we processed the partial first.
   if (msg.message_state === MessageState.GENERATING) {
     return { accept: false, reason: "partial" };
   }
 
-  // 3. Groups are unsupported (no mention metadata exists in the protocol, so
+  // 4. Groups are unsupported (no mention metadata exists in the protocol, so
   //    a mentions-only policy is impossible).
   if (msg.group_id) {
     return { accept: false, reason: "group_unsupported" };
   }
 
-  // 4. Recalls.
+  // 5. Recalls.
   if (msg.delete_time_ms) {
     return { accept: false, reason: "recall" };
   }
 
-  // 5. Nothing renderable: empty item list, or every item is a type we can't
+  // 6. Nothing renderable: empty item list, or every item is a type we can't
   //    map (location/card/sticker/system/...). These would surface as empty
   //    turns.
   const items = msg.item_list ?? [];
@@ -64,4 +70,8 @@ export function filterInbound(msg: WeixinMessage): FilterVerdict {
   }
 
   return { accept: true };
+}
+
+export function isCredentialSelfEcho(msg: WeixinMessage, credentialKey?: string): boolean {
+  return Boolean(credentialKey && msg.from_user_id === credentialKey);
 }

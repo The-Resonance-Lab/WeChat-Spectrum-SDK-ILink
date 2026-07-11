@@ -18,7 +18,7 @@ import {
 } from "./ilink/index.js";
 import type { GetUpdatesResp, WeixinMessage } from "./ilink/index.js";
 import { messageToContent } from "./content.js";
-import { filterInbound } from "./filters.js";
+import { filterInbound, isCredentialSelfEcho } from "./filters.js";
 import { deterministicMessageKey } from "./keys.js";
 import { deliverContent } from "./send.js";
 import {
@@ -426,7 +426,7 @@ export class IlinkRuntime {
         contextTokens[msg.from_user_id] = msg.context_token;
       }
       const key = deterministicMessageKey(msg, session.credentialKey);
-      const verdict = filterInbound(msg);
+      const verdict = filterInbound(msg, session.credentialKey);
       if (verdict.accept) {
         accepted.push({ credentialKey: session.credentialKey, key, message: msg });
       } else {
@@ -478,12 +478,23 @@ export class IlinkRuntime {
       return;
     }
 
+    if (await this.retireSelfEchoClaim(item, session)) return;
+
     const content = this.toContent(item.message, session);
     if (!content) {
       await this.config.store.ackDispatched(item.key).catch(() => {});
       return;
     }
     await emit(this.toRecord(item.key, item.message, content, session.credentialKey));
+  }
+
+  private async retireSelfEchoClaim(
+    item: ClaimedMessage,
+    session: RuntimeSession,
+  ): Promise<boolean> {
+    if (!isCredentialSelfEcho(item.message, session.credentialKey)) return false;
+    await this.config.store.ackDispatched(item.key).catch(() => {});
+    return true;
   }
 
   private credentialKeyFromMessageKey(key: string): string | null {
