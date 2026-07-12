@@ -1,6 +1,6 @@
 {
   "name": "wechat-ilink-photon-sdk",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "WeChat iLink bot provider for Spectrum (Photon) — a definePlatform provider over the iLink bot protocol, with durable claim-before-emit inbound and per-contact history.",
   "keywords": [
     "spectrum",
@@ -48,8 +48,8 @@
     "smoke": "tsx scripts/live-smoke.ts",
     "example:pong": "tsx examples/pong-bot.ts",
     "example:smoke": "tsx examples/smoke-bot.ts",
-    "prepare": "pnpm build",
-    "prepublishOnly": "pnpm build"
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run build"
   },
   "peerDependencies": {
     "@spectrum-ts/core": "^8.2.0"

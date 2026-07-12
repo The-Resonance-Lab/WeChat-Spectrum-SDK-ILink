@@ -17,6 +17,7 @@ import {
   sendText,
 } from "./ilink/index.js";
 import type { ApiClient } from "./ilink/index.js";
+import type { SendMessageLifecycle } from "./ilink/index.js";
 
 const PLATFORM = "WeChatIlink";
 
@@ -41,6 +42,7 @@ async function sendBuffer(
   mimeType: string,
   contextToken: string,
   preferredName?: string,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   const ext =
     preferredName && preferredName.includes(".")
@@ -51,7 +53,14 @@ async function sendBuffer(
   const filePath = path.join(dir, name);
   try {
     await writeFile(filePath, buf);
-    return await sendMediaFile(api, to, filePath, contextToken);
+    return await sendMediaFile(
+      api,
+      to,
+      filePath,
+      contextToken,
+      undefined,
+      lifecycle,
+    );
   } finally {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   }
@@ -74,19 +83,26 @@ export async function deliverContent(
   to: string,
   content: Content,
   resolveToken: TokenResolver,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   switch (content.type) {
     case "text":
-      return sendText(api, to, content.text, await resolveToken());
+      return sendText(api, to, content.text, await resolveToken(), lifecycle);
 
     case "markdown":
-      return sendText(api, to, content.markdown, await resolveToken());
+      return sendText(api, to, content.markdown, await resolveToken(), lifecycle);
 
     case "richlink":
-      return sendText(api, to, content.url, await resolveToken());
+      return sendText(api, to, content.url, await resolveToken(), lifecycle);
 
     case "app":
-      return sendText(api, to, await content.url(), await resolveToken());
+      return sendText(
+        api,
+        to,
+        await content.url(),
+        await resolveToken(),
+        lifecycle,
+      );
 
     case "attachment": {
       const buf = await content.read();
@@ -97,6 +113,7 @@ export async function deliverContent(
         content.mimeType ?? "application/octet-stream",
         await resolveToken(),
         content.name,
+        lifecycle,
       );
     }
 
@@ -110,6 +127,7 @@ export async function deliverContent(
         content.mimeType ?? "audio/mp4",
         await resolveToken(),
         content.name ?? "voice.m4a",
+        lifecycle,
       );
     }
 
@@ -123,12 +141,13 @@ export async function deliverContent(
         "text/vcard",
         await resolveToken(),
         `${name}.vcf`,
+        lifecycle,
       );
     }
 
     case "reply":
       // iLink send cannot quote — deliver the reply body as a plain message.
-      return deliverContent(api, to, content.content, resolveToken);
+      return deliverContent(api, to, content.content, resolveToken, lifecycle);
 
     case "reaction":
       throw UnsupportedError.content("reaction", PLATFORM);

@@ -68,3 +68,14 @@ the bare `upload_param` the client expected, so **every media send failed** with
 verbatim when present (falling back to building the URL from `upload_param`),
 and to accept either field. Verified end-to-end against a live session.
 **Submitted upstream: photon-hq/wechat-ilink-client#3.**
+
+### P6 — provenance-based bot gate (`src/filters.ts`, `src/runtime.ts`)
+
+The QR scanner's `userId` is the credential key, so scanner identity cannot
+distinguish user traffic from bot output. Production-shaped USER messages are
+addressed to `@im.bot` and are accepted even when `from_user_id` equals the
+credential. Protocol BOT messages, unknown direction, and exact
+credential-scoped matches against durable outbound client-id receipts are
+filtered before claim/emit. Every outbound request client id is registered
+before provider I/O (including each multipart request) and settled afterward;
+the optional store hooks keep exact matching durable across races and restarts.

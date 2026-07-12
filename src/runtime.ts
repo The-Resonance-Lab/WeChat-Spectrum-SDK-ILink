@@ -16,9 +16,13 @@ import {
   LongPollTimeoutError,
   normalizeAccountId,
 } from "./ilink/index.js";
-import type { GetUpdatesResp, WeixinMessage } from "./ilink/index.js";
+import type {
+  GetUpdatesResp,
+  SendMessageLifecycle,
+  WeixinMessage,
+} from "./ilink/index.js";
 import { messageToContent } from "./content.js";
-import { filterInbound } from "./filters.js";
+import { filterInbound, hasBotRecipientDirectionHint } from "./filters.js";
 import { deterministicMessageKey } from "./keys.js";
 import { deliverContent } from "./send.js";
 import {
@@ -26,6 +30,7 @@ import {
   SessionExpiredError,
   type ClaimBatch,
   type ClaimedMessage,
+  type FilteredMessage,
   type HealthSnapshot,
   type IlinkCredentials,
   type IlinkInbound,
@@ -417,20 +422,49 @@ export class IlinkRuntime {
   ): Promise<void> {
     const msgs = resp.msgs ?? [];
 
+    const matchedOutboundClientIds = await this.matchOutboundClientIds(
+      session.credentialKey,
+      msgs.flatMap((msg) => (msg.client_id ? [msg.client_id] : [])),
+    );
+
     const accepted: ClaimedMessage[] = [];
-    const filtered: { key: string; reason: string }[] = [];
+    const filtered: FilteredMessage[] = [];
     const contextTokens: Record<string, string> = {};
+    let shadowBotRecipientDirectionCount = 0;
 
     for (const msg of msgs) {
-      if (msg.from_user_id && msg.context_token) {
+      const key = deterministicMessageKey(msg, session.credentialKey);
+      const shadowBotRecipientDirection = hasBotRecipientDirectionHint(
+        msg,
+        session.credentialKey,
+      );
+      if (shadowBotRecipientDirection) {
+        shadowBotRecipientDirectionCount += 1;
+      }
+      const verdict = filterInbound(msg, {
+        exactOutboundReceipt: Boolean(
+          msg.client_id && matchedOutboundClientIds.has(msg.client_id),
+        ),
+      });
+      if (
+        verdict.provenance === "user" &&
+        msg.from_user_id &&
+        msg.context_token
+      ) {
         contextTokens[msg.from_user_id] = msg.context_token;
       }
-      const key = deterministicMessageKey(msg, session.credentialKey);
-      const verdict = filterInbound(msg);
       if (verdict.accept) {
         accepted.push({ credentialKey: session.credentialKey, key, message: msg });
       } else {
-        filtered.push({ key, reason: verdict.reason });
+        filtered.push({
+          key,
+          reason: verdict.reason,
+          message: msg,
+          provenance: verdict.provenance,
+          ...(shadowBotRecipientDirection
+            ? { shadowBotRecipientDirection: true }
+            : {}),
+        });
       }
     }
 
@@ -447,6 +481,32 @@ export class IlinkRuntime {
       contextTokens,
     };
     const { freshKeys } = await this.config.store.claimBatch(batch);
+
+    if (shadowBotRecipientDirectionCount > 0) {
+      this.filterCounters.shadow_bot_recipient_direction =
+        (this.filterCounters.shadow_bot_recipient_direction ?? 0) +
+        shadowBotRecipientDirectionCount;
+    }
+
+    for (const item of filtered) {
+      if (
+        item.reason !== "outbound_echo_exact" ||
+        !item.message?.client_id ||
+        !this.config.store.markOutboundReceiptMatched
+      ) {
+        continue;
+      }
+      await this.config.store
+        .markOutboundReceiptMatched({
+          credentialKey: session.credentialKey,
+          clientId: item.message.client_id,
+          providerMessageKey: item.key,
+          matchedAt: Date.now(),
+        })
+        .catch((error) => {
+          this.log(`markOutboundReceiptMatched failed: ${errMessage(error)}`);
+        });
+    }
 
     session.cursor = newCursor;
     for (const [userId, token] of Object.entries(contextTokens)) {
@@ -478,6 +538,37 @@ export class IlinkRuntime {
       return;
     }
 
+    const clientId = item.message.client_id;
+    const matches = await this.matchOutboundClientIds(
+      session.credentialKey,
+      clientId ? [clientId] : [],
+    );
+    const replayVerdict = filterInbound(item.message, {
+      exactOutboundReceipt: Boolean(clientId && matches.has(clientId)),
+    });
+    if (!replayVerdict.accept) {
+      await this.config.store.ackDispatched(item.key).catch(() => {});
+      this.filterCounters[replayVerdict.reason] =
+        (this.filterCounters[replayVerdict.reason] ?? 0) + 1;
+      if (
+        replayVerdict.reason === "outbound_echo_exact" &&
+        clientId &&
+        this.config.store.markOutboundReceiptMatched
+      ) {
+        await this.config.store
+          .markOutboundReceiptMatched({
+            credentialKey: session.credentialKey,
+            clientId,
+            providerMessageKey: item.key,
+            matchedAt: Date.now(),
+          })
+          .catch((error) => {
+            this.log(`markOutboundReceiptMatched failed: ${errMessage(error)}`);
+          });
+      }
+      return;
+    }
+
     const content = this.toContent(item.message, session);
     if (!content) {
       await this.config.store.ackDispatched(item.key).catch(() => {});
@@ -491,6 +582,29 @@ export class IlinkRuntime {
     const parts = key.split(":");
     if (parts.length < 5) return null;
     return decodeAddressPart(parts[1]!);
+  }
+
+  private async matchOutboundClientIds(
+    credentialKey: string,
+    clientIds: readonly string[],
+  ): Promise<Set<string>> {
+    if (clientIds.length === 0 || !this.config.store.matchOutboundClientIds) {
+      return new Set();
+    }
+    try {
+      return new Set(
+        await this.config.store.matchOutboundClientIds(
+          credentialKey,
+          [...new Set(clientIds)],
+        ),
+      );
+    } catch (error) {
+      // A configured durable matcher is part of the safety boundary. Propagate
+      // failure so the cursor stays stale and the batch retries; silently
+      // treating a lookup outage as "no match" could emit an exact echo.
+      this.log(`matchOutboundClientIds failed: ${errMessage(error)}`);
+      throw error;
+    }
   }
 
   private toContent(msg: WeixinMessage, session: RuntimeSession): Content | null {
@@ -732,6 +846,40 @@ export class IlinkRuntime {
     return run;
   }
 
+  private outboundReceiptLifecycle(
+    session: RuntimeSession,
+  ): SendMessageLifecycle | undefined {
+    const store = this.config.store;
+    if (!store.prepareOutboundReceipt) return undefined;
+    return {
+      prepared: async ({ clientId, toUserId, partIndex }) => {
+        await store.prepareOutboundReceipt!({
+          credentialKey: session.credentialKey,
+          clientId,
+          toUserId,
+          partIndex,
+          preparedAt: Date.now(),
+        });
+      },
+      settled: async ({ clientId, outcome, error }) => {
+        if (!store.settleOutboundReceipt) return;
+        try {
+          await store.settleOutboundReceipt({
+            credentialKey: session.credentialKey,
+            clientId,
+            state: outcome,
+            settledAt: Date.now(),
+            ...(error ? { error } : {}),
+          });
+        } catch (settleError) {
+          // The prepared receipt remains matchable. Never turn a provider-
+          // confirmed send into an application retry because settlement failed.
+          this.log(`settleOutboundReceipt failed: ${errMessage(settleError)}`);
+        }
+      },
+    };
+  }
+
   async send(toUserId: string, content: Content): Promise<string> {
     const target = parseScopedUserAddress(toUserId);
     const session = target.credentialKey
@@ -747,8 +895,12 @@ export class IlinkRuntime {
 
     await this.pace(session);
     try {
-      return await deliverContent(session.api, target.userId, content, () =>
-        this.resolveToken(session, target.userId),
+      return await deliverContent(
+        session.api,
+        target.userId,
+        content,
+        () => this.resolveToken(session, target.userId),
+        this.outboundReceiptLifecycle(session),
       );
     } catch (err) {
       return this.rethrowSessionExpiry(session, err);

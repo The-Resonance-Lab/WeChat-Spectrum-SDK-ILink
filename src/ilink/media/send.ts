@@ -6,7 +6,7 @@
  */
 import path from "node:path";
 
-import type { ApiClient } from "../api/client.js";
+import { IlinkApiError, type ApiClient } from "../api/client.js";
 import type {
   MessageItem,
   SendMessageReq,
@@ -29,6 +29,25 @@ function generateClientId(): string {
   return generateId("wechat-ilink");
 }
 
+export type SendMessageOutcome = "sent" | "unknown" | "failed";
+
+export interface SendMessageLifecycle {
+  /** Must durably register the client id; rejection aborts before provider I/O. */
+  prepared?(input: {
+    clientId: string;
+    toUserId: string;
+    partIndex: number;
+  }): Promise<void>;
+  /** Best-effort settlement; callers must not turn a confirmed send into a retry. */
+  settled?(input: {
+    clientId: string;
+    toUserId: string;
+    partIndex: number;
+    outcome: SendMessageOutcome;
+    error?: string;
+  }): Promise<void>;
+}
+
 function buildReq(params: {
   to: string;
   contextToken?: string;
@@ -47,6 +66,41 @@ function buildReq(params: {
   };
 }
 
+async function dispatchRequest(
+  api: ApiClient,
+  req: SendMessageReq,
+  partIndex: number,
+  lifecycle?: SendMessageLifecycle,
+): Promise<string> {
+  const clientId = req.msg?.client_id;
+  const toUserId = req.msg?.to_user_id;
+  if (!clientId || !toUserId) {
+    throw new Error("iLink send request is missing client_id or to_user_id.");
+  }
+
+  await lifecycle?.prepared?.({ clientId, toUserId, partIndex });
+  try {
+    await api.sendMessage(req);
+  } catch (error) {
+    const outcome: SendMessageOutcome =
+      error instanceof IlinkApiError ? "failed" : "unknown";
+    await lifecycle
+      ?.settled?.({
+        clientId,
+        toUserId,
+        partIndex,
+        outcome,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      .catch(() => {});
+    throw error;
+  }
+  await lifecycle
+    ?.settled?.({ clientId, toUserId, partIndex, outcome: "sent" })
+    .catch(() => {});
+  return clientId;
+}
+
 // ---------------------------------------------------------------------------
 // Public send helpers
 // ---------------------------------------------------------------------------
@@ -59,6 +113,7 @@ export async function sendText(
   to: string,
   text: string,
   contextToken: string,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   const clientId = generateClientId();
   const req: SendMessageReq = {
@@ -74,8 +129,7 @@ export async function sendText(
       context_token: contextToken,
     },
   };
-  await api.sendMessage(req);
-  return clientId;
+  return dispatchRequest(api, req, 0, lifecycle);
 }
 
 /**
@@ -87,6 +141,7 @@ export async function sendImage(
   uploaded: UploadedFileInfo,
   contextToken: string,
   caption?: string,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   const items: MessageItem[] = [];
   if (caption) {
@@ -109,10 +164,9 @@ export async function sendImage(
 
   // Send each item as its own request (text first, then image)
   let lastClientId = "";
-  for (const item of items) {
+  for (const [partIndex, item] of items.entries()) {
     const req = buildReq({ to, contextToken, items: [item] });
-    lastClientId = req.msg?.client_id ?? lastClientId;
-    await api.sendMessage(req);
+    lastClientId = await dispatchRequest(api, req, partIndex, lifecycle);
   }
   return lastClientId;
 }
@@ -126,6 +180,7 @@ export async function sendVideo(
   uploaded: UploadedFileInfo,
   contextToken: string,
   caption?: string,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   const items: MessageItem[] = [];
   if (caption) {
@@ -147,10 +202,9 @@ export async function sendVideo(
   });
 
   let lastClientId = "";
-  for (const item of items) {
+  for (const [partIndex, item] of items.entries()) {
     const req = buildReq({ to, contextToken, items: [item] });
-    lastClientId = req.msg?.client_id ?? lastClientId;
-    await api.sendMessage(req);
+    lastClientId = await dispatchRequest(api, req, partIndex, lifecycle);
   }
   return lastClientId;
 }
@@ -165,6 +219,7 @@ export async function sendFileMessage(
   uploaded: UploadedFileInfo,
   contextToken: string,
   caption?: string,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   const items: MessageItem[] = [];
   if (caption) {
@@ -187,10 +242,9 @@ export async function sendFileMessage(
   });
 
   let lastClientId = "";
-  for (const item of items) {
+  for (const [partIndex, item] of items.entries()) {
     const req = buildReq({ to, contextToken, items: [item] });
-    lastClientId = req.msg?.client_id ?? lastClientId;
-    await api.sendMessage(req);
+    lastClientId = await dispatchRequest(api, req, partIndex, lifecycle);
   }
   return lastClientId;
 }
@@ -207,6 +261,7 @@ export async function sendMediaFile(
   filePath: string,
   contextToken: string,
   caption?: string,
+  lifecycle?: SendMessageLifecycle,
 ): Promise<string> {
   const mime = getMimeFromFilename(filePath);
   const cdnBaseUrl = api.cdnBaseUrl;
@@ -218,7 +273,7 @@ export async function sendMediaFile(
       api,
       cdnBaseUrl,
     });
-    return sendVideo(api, to, uploaded, contextToken, caption);
+    return sendVideo(api, to, uploaded, contextToken, caption, lifecycle);
   }
 
   if (mime.startsWith("image/")) {
@@ -228,7 +283,7 @@ export async function sendMediaFile(
       api,
       cdnBaseUrl,
     });
-    return sendImage(api, to, uploaded, contextToken, caption);
+    return sendImage(api, to, uploaded, contextToken, caption, lifecycle);
   }
 
   // File attachment
@@ -246,5 +301,6 @@ export async function sendMediaFile(
     uploaded,
     contextToken,
     caption,
+    lifecycle,
   );
 }
