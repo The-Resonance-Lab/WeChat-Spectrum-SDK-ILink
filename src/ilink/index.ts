@@ -72,6 +72,10 @@ export type { DownloadedMedia } from "./media/download.js";
 export { uploadImage, uploadVideo, uploadFile } from "./media/upload.js";
 export type { UploadedFileInfo } from "./media/upload.js";
 export { sendText, sendImage, sendVideo, sendFileMessage, sendMediaFile } from "./media/send.js";
+export type {
+  SendMessageLifecycle,
+  SendMessageOutcome,
+} from "./media/send.js";
 
 // CDN primitives
 export { encryptAesEcb, decryptAesEcb, aesEcbPaddedSize } from "./cdn/aes-ecb.js";

@@ -11,6 +11,9 @@ import type {
   ClaimedMessage,
   IlinkCredentials,
   IlinkStateStore,
+  OutboundReceiptMatch,
+  OutboundReceiptPreparation,
+  OutboundReceiptSettlement,
 } from "./types.js";
 import type { WeixinMessage } from "./ilink/index.js";
 
@@ -18,6 +21,14 @@ interface Row {
   credentialKey: string;
   message: WeixinMessage;
   acked: boolean;
+}
+
+interface ReceiptRow extends OutboundReceiptPreparation {
+  state: "prepared" | "sent" | "unknown" | "failed" | "matched";
+  settledAt?: number;
+  matchedAt?: number;
+  providerMessageKey?: string;
+  error?: string;
 }
 
 export interface InMemoryStoreOptions {
@@ -32,6 +43,7 @@ export class InMemoryIlinkStateStore implements IlinkStateStore {
   private readonly cursors = new Map<string, string>();
   private readonly rows = new Map<string, Row>();
   private readonly tokens = new Map<string, string>();
+  private readonly receipts = new Map<string, ReceiptRow>();
 
   constructor(opts: InMemoryStoreOptions = {}) {
     let seededKey = "default";
@@ -84,6 +96,52 @@ export class InMemoryIlinkStateStore implements IlinkStateStore {
     return { freshKeys };
   }
 
+  async prepareOutboundReceipt(
+    receipt: OutboundReceiptPreparation,
+  ): Promise<void> {
+    const key = receiptKey(receipt.credentialKey, receipt.clientId);
+    if (this.receipts.has(key)) return;
+    this.receipts.set(key, {
+      ...receipt,
+      state: "prepared",
+    });
+  }
+
+  async settleOutboundReceipt(
+    receipt: OutboundReceiptSettlement,
+  ): Promise<void> {
+    const key = receiptKey(receipt.credentialKey, receipt.clientId);
+    const row = this.receipts.get(key);
+    if (!row) return;
+    // An echo may match while the provider request is still settling. Preserve
+    // that stronger observation instead of regressing `matched` back to sent.
+    if (row.state !== "matched") row.state = receipt.state;
+    row.settledAt = receipt.settledAt;
+    row.error = receipt.error;
+  }
+
+  async matchOutboundClientIds(
+    credentialKey: string,
+    clientIds: readonly string[],
+  ): Promise<string[]> {
+    return clientIds.filter((clientId) => {
+      const row = this.receipts.get(receiptKey(credentialKey, clientId));
+      return Boolean(row && row.state !== "failed");
+    });
+  }
+
+  async markOutboundReceiptMatched(
+    receipt: OutboundReceiptMatch,
+  ): Promise<void> {
+    const row = this.receipts.get(
+      receiptKey(receipt.credentialKey, receipt.clientId),
+    );
+    if (!row || row.state === "failed") return;
+    row.state = "matched";
+    row.matchedAt = receipt.matchedAt;
+    row.providerMessageKey = receipt.providerMessageKey;
+  }
+
   async listUnacked(limit: number, afterKey?: string): Promise<ClaimedMessage[]> {
     const out: ClaimedMessage[] = [];
     let started = afterKey == null;
@@ -116,4 +174,8 @@ export class InMemoryIlinkStateStore implements IlinkStateStore {
 
 function credentialKeyForCredentials(creds: IlinkCredentials): string {
   return creds.userId?.trim() || creds.accountId.trim() || "default";
+}
+
+function receiptKey(credentialKey: string, clientId: string): string {
+  return `${credentialKey}\0${clientId}`;
 }

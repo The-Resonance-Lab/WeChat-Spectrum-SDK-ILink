@@ -34,6 +34,10 @@ export type {
   ClaimResult,
   ClaimedMessage,
   FilteredMessage,
+  OutboundReceiptState,
+  OutboundReceiptPreparation,
+  OutboundReceiptSettlement,
+  OutboundReceiptMatch,
   HealthSnapshot,
   SessionState,
   IlinkInbound,
@@ -41,8 +45,16 @@ export type {
 
 // Building blocks (exported for testing and custom pipelines)
 export { deterministicMessageKey } from "./keys.js";
-export { filterInbound } from "./filters.js";
-export type { FilterVerdict } from "./filters.js";
+export {
+  classifyInboundProvenance,
+  filterInbound,
+  hasBotRecipientDirectionHint,
+} from "./filters.js";
+export type {
+  FilterVerdict,
+  InboundGateContext,
+  InboundProvenance,
+} from "./filters.js";
 export { messageToContent } from "./content.js";
 export type { ContentMapOptions } from "./content.js";
 export { deliverContent } from "./send.js";
@@ -69,6 +81,8 @@ export type {
   GetUpdatesResp,
   SendMessageReq,
   SendMessageResp,
+  SendMessageLifecycle,
+  SendMessageOutcome,
   LoginResult,
   QRLoginOptions,
 } from "./ilink/index.js";

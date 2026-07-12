@@ -66,6 +66,107 @@ describe("IlinkRuntime", () => {
     expect(health.sessionState).toBe("ready");
   });
 
+  it("accepts a real scanner message when from_user_id equals the credential", async () => {
+    const { server, records } = await boot();
+    server.pushUpdate({
+      msgs: [
+        userText("manual scanner message", {
+          from_user_id: "scanner-a",
+          context_token: "ctx-scanner",
+        }),
+      ],
+      get_updates_buf: "scanner-1",
+    });
+
+    await waitFor(() => records.length === 1);
+    expect(records[0]!.fromUserId).toBe("scanner-a");
+    expect(records[0]!.content).toMatchObject({ text: "manual scanner message" });
+  });
+
+  it("drops an ambiguous timeout receipt when its USER-shaped echo arrives", async () => {
+    const { server, store, runtime, records } = await boot();
+    await store.prepareOutboundReceipt({
+      credentialKey: "scanner-a",
+      clientId: "echo-client-1",
+      toUserId: "scanner-a",
+      partIndex: 0,
+      preparedAt: Date.now(),
+    });
+    await store.settleOutboundReceipt({
+      credentialKey: "scanner-a",
+      clientId: "echo-client-1",
+      state: "unknown",
+      settledAt: Date.now(),
+    });
+
+    server.pushUpdate({
+      msgs: [userText("echo", { client_id: "echo-client-1" })],
+      get_updates_buf: "echo-1",
+    });
+    await waitFor(async () => (await store.getCursor("scanner-a")) === "echo-1");
+    expect(records).toHaveLength(0);
+    expect(await store.getContextToken("u1", "scanner-a")).toBeNull();
+    expect((await runtime.healthSnapshot()).filterCounters).toMatchObject({
+      outbound_echo_exact: 1,
+    });
+    expect(
+      await store.matchOutboundClientIds("scanner-a", ["echo-client-1"]),
+    ).toEqual(["echo-client-1"]);
+  });
+
+  it("scopes exact outbound receipts to one credential", async () => {
+    const { server, store, records } = await boot();
+    await store.prepareOutboundReceipt({
+      credentialKey: "scanner-b",
+      clientId: "shared-client",
+      toUserId: "scanner-b",
+      partIndex: 0,
+      preparedAt: Date.now(),
+    });
+    server.pushUpdate({
+      msgs: [userText("belongs to scanner-a", { client_id: "shared-client" })],
+      get_updates_buf: "scope-1",
+    });
+    await waitFor(() => records.length === 1);
+    expect(records[0]!.content).toMatchObject({ text: "belongs to scanner-a" });
+  });
+
+  it("does not emit or advance past a configured receipt lookup failure", async () => {
+    server = new FakeIlinkServer();
+    const baseUrl = await server.start();
+    const store = new InMemoryIlinkStateStore({
+      credentials: {
+        botToken: "t",
+        accountId: "bot@im.bot",
+        baseUrl,
+        userId: "scanner-a",
+      },
+    });
+    const match = store.matchOutboundClientIds.bind(store);
+    let failLookup = true;
+    store.matchOutboundClientIds = async (...args) => {
+      if (failLookup) {
+        failLookup = false;
+        throw new Error("receipt lookup unavailable");
+      }
+      return match(...args);
+    };
+    runtime = new IlinkRuntime(config(store));
+    const { emit, records } = collectingEmit();
+    runtime.start(emit, () => {});
+
+    const redelivered = userText("retry safely", { client_id: "retry-client" });
+    server.pushUpdate({ msgs: [redelivered], get_updates_buf: "retry-1" });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(records).toHaveLength(0);
+    expect(await store.getCursor("scanner-a")).not.toBe("retry-1");
+
+    // Simulate the provider replaying from the stale cursor after the retry delay.
+    server.pushUpdate({ msgs: [redelivered], get_updates_buf: "retry-1" });
+    await waitFor(() => records.length === 1, { timeoutMs: 5000 });
+    expect(records[0]!.content).toMatchObject({ text: "retry safely" });
+  });
+
   it("filters bot echoes, partials, and groups; counts the reasons", async () => {
     const { server, runtime, records } = await boot();
     server.pushUpdate({
@@ -135,6 +236,49 @@ describe("IlinkRuntime", () => {
     expect(records[0]!.content).toMatchObject({ text: "recovered" });
   });
 
+  it("retires a claimed exact echo during startup recovery", async () => {
+    server = new FakeIlinkServer();
+    const baseUrl = await server.start();
+    const store = new InMemoryIlinkStateStore({
+      credentials: {
+        botToken: "t",
+        accountId: "bot@im.bot",
+        baseUrl,
+        userId: "scanner-a",
+      },
+    });
+    await store.prepareOutboundReceipt({
+      credentialKey: "scanner-a",
+      clientId: "recovery-echo",
+      toUserId: "scanner-a",
+      partIndex: 0,
+      preparedAt: Date.now(),
+    });
+    await store.claimBatch({
+      credentialKey: "scanner-a",
+      accepted: [
+        {
+          credentialKey: "scanner-a",
+          key: "ilink:c2Nhbm5lci1h:u9:s:2",
+          message: userText("old echo", {
+            from_user_id: "scanner-a",
+            client_id: "recovery-echo",
+            seq: 2,
+          }),
+        },
+      ],
+      filtered: [],
+      cursor: "c",
+      contextTokens: {},
+    });
+
+    runtime = new IlinkRuntime(config(store));
+    const { emit, records } = collectingEmit();
+    runtime.start(emit, () => {});
+    await waitFor(async () => (await store.listUnacked(10)).length === 0);
+    expect(records).toHaveLength(0);
+  });
+
   it("shadow mode claims but never emits", async () => {
     const { server, store, records } = await boot({ shadow: true });
     server.pushUpdate({ msgs: [userText("shadowed")], get_updates_buf: "s1" });
@@ -148,7 +292,7 @@ describe("IlinkRuntime", () => {
   });
 
   it("surfaces a server-rejected send (P1: ret != 0 throws IlinkApiError)", async () => {
-    const { server, runtime, records } = await boot();
+    const { server, store, runtime, records } = await boot();
     server.pushUpdate({ msgs: [userText("seed")], get_updates_buf: "c1" });
     await waitFor(() => records.length === 1); // seeds the context token for u1
 
@@ -156,6 +300,24 @@ describe("IlinkRuntime", () => {
     await expect(
       runtime.send("u1", { type: "text", text: "reply" } as never),
     ).rejects.toMatchObject({ name: "IlinkApiError" });
+    const rejectedId = server.sends.at(-1)?.msg?.client_id;
+    expect(rejectedId).toBeTruthy();
+    expect(
+      await store.matchOutboundClientIds("scanner-a", [rejectedId!]),
+    ).toEqual([]);
+  });
+
+  it("registers a successful outbound client id as a durable receipt", async () => {
+    const { server, store, runtime, records } = await boot();
+    server.pushUpdate({ msgs: [userText("seed")], get_updates_buf: "seed-send" });
+    await waitFor(() => records.length === 1);
+    const clientId = await runtime.send("u1", {
+      type: "text",
+      text: "reply",
+    } as never);
+    expect(
+      await store.matchOutboundClientIds("scanner-a", [clientId]),
+    ).toEqual([clientId]);
   });
 
   it("on session expiry (-14) waits for a fresh token, then resumes", async () => {

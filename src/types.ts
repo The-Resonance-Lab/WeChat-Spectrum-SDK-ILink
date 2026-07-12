@@ -4,6 +4,7 @@
 import { z } from "zod";
 import type { Content } from "@spectrum-ts/core";
 import type { WeixinMessage } from "./ilink/index.js";
+import type { InboundProvenance } from "./filters.js";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -76,6 +77,40 @@ export interface ClaimedMessage {
 export interface FilteredMessage {
   key: string;
   reason: string;
+  /** Raw protocol envelope for durable classifier audit/replay. */
+  message?: WeixinMessage;
+  /** Provenance decision that caused or preceded the content filter. */
+  provenance?: InboundProvenance;
+  /** Telemetry only; never changes the hard provenance verdict. */
+  shadowBotRecipientDirection?: boolean;
+}
+
+export type OutboundReceiptState = "sent" | "unknown" | "failed";
+
+/** Registered before provider I/O so an immediate echo cannot win a race. */
+export interface OutboundReceiptPreparation {
+  credentialKey: string;
+  clientId: string;
+  toUserId: string;
+  partIndex: number;
+  preparedAt: number;
+}
+
+/** Best-known result of one prepared outbound request. */
+export interface OutboundReceiptSettlement {
+  credentialKey: string;
+  clientId: string;
+  state: OutboundReceiptState;
+  settledAt: number;
+  error?: string;
+}
+
+/** Marks a receipt after its exact client id appears in an inbound poll. */
+export interface OutboundReceiptMatch {
+  credentialKey: string;
+  clientId: string;
+  providerMessageKey: string;
+  matchedAt: number;
 }
 
 /** One poll's worth of durable state to commit atomically. */
@@ -136,6 +171,24 @@ export interface IlinkStateStore {
    * restart).
    */
   claimBatch(batch: ClaimBatch): Promise<ClaimResult>;
+
+  /**
+   * Optional durable outbound provenance hooks. A production store should
+   * register before network I/O, then retain sent/unknown receipts long enough
+   * for restart-safe exact matching. Preparation errors abort the send.
+   */
+  prepareOutboundReceipt?(receipt: OutboundReceiptPreparation): Promise<void>;
+  settleOutboundReceipt?(receipt: OutboundReceiptSettlement): Promise<void>;
+  /**
+   * Return the exact client ids already registered for this credential. The
+   * lookup is non-consuming and must exclude definitely failed attempts.
+   */
+  matchOutboundClientIds?(
+    credentialKey: string,
+    clientIds: readonly string[],
+  ): Promise<string[]>;
+  /** Best-effort observability update after the filtered row is durable. */
+  markOutboundReceiptMatched?(receipt: OutboundReceiptMatch): Promise<void>;
 
   /**
    * Messages claimed but not yet acked as dispatched (restart sweep source),

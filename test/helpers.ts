@@ -23,6 +23,7 @@ export function userText(
   return {
     seq: seqCounter++,
     from_user_id: "u1",
+    to_user_id: "bot@im.bot",
     message_type: MessageType.USER,
     message_state: MessageState.FINISH,
     create_time_ms: 1_700_000_000_000,
