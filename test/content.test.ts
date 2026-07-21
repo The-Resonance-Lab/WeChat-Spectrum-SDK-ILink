@@ -21,14 +21,32 @@ describe("messageToContent", () => {
     expect(c).toMatchObject({ type: "text", text: "hello" });
   });
 
-  it("prefers voice speech-to-text transcript as text", () => {
+  it("keeps voice audio alongside the speech-to-text transcript", () => {
     const c = messageToContent(
       withItems([
-        { type: MessageItemType.VOICE, voice_item: { text: "spoken words" } },
+        {
+          type: MessageItemType.VOICE,
+          voice_item: {
+            text: "spoken words",
+            encode_type: 4,
+            sample_rate: 16_000,
+            media: { encrypt_query_param: "q", aes_key: "k" },
+          },
+        },
       ]),
       opts,
     );
-    expect(c).toMatchObject({ type: "text", text: "spoken words" });
+    expect(c).toMatchObject({
+      type: "voice",
+      transcript: "spoken words",
+      name: "voice.silk",
+      mimeType: "audio/silk",
+      sampleRate: 16_000,
+    });
+    expect(c).toEqual(expect.objectContaining({
+      read: expect.any(Function),
+      stream: expect.any(Function),
+    }));
   });
 
   it("maps an image to a lazy attachment", () => {

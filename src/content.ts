@@ -25,19 +25,37 @@ export interface ContentMapOptions {
   maxMediaBytes: number;
 }
 
-/** Voice `encode_type` -> MIME (per the protocol's encoding table). */
+/** Voice `encode_type` -> MIME, including the codec bytes observed from iLink. */
 function voiceMime(encodeType: number | undefined): string {
   switch (encodeType) {
-    case 5:
-      return "audio/amr";
+    // iLink currently emits raw SILK_V3 bytes for both values in production,
+    // including messages whose protocol enum still reports 4 (speex).
+    case 4:
     case 6:
       return "audio/silk";
+    case 5:
+      return "audio/amr";
     case 7:
       return "audio/mpeg";
     case 8:
       return "audio/ogg";
     default:
       return "audio/mp4";
+  }
+}
+
+function voiceName(mimeType: string): string {
+  switch (mimeType) {
+    case "audio/silk":
+      return "voice.silk";
+    case "audio/amr":
+      return "voice.amr";
+    case "audio/mpeg":
+      return "voice.mp3";
+    case "audio/ogg":
+      return "voice.ogg";
+    default:
+      return "voice.m4a";
   }
 }
 
@@ -122,17 +140,24 @@ function itemToContent(
     }
 
     case MessageItemType.VOICE: {
-      // Prefer the speech-to-text transcript when present — it is the useful
-      // signal for an agent; otherwise expose the audio lazily.
+      // Keep the provider transcript as metadata on the voice content. Returning
+      // text here used to discard the only lazy handle to the original audio.
       const stt = item.voice_item?.text?.trim();
-      if (stt) return asText(stt);
       const { read, stream } = bufferReaders(makeLazyRead(item, opts));
-      return asVoice({
-        name: "voice.amr",
-        mimeType: voiceMime(item.voice_item?.encode_type),
+      const mimeType = voiceMime(item.voice_item?.encode_type);
+      const voice = asVoice({
+        name: voiceName(mimeType),
+        mimeType,
         size: declaredSize(item),
         read,
         stream,
+      });
+      const sampleRate = item.voice_item?.sample_rate;
+      return Object.assign(voice, {
+        ...(stt ? { transcript: stt } : {}),
+        ...(typeof sampleRate === "number" && Number.isFinite(sampleRate)
+          ? { sampleRate }
+          : {}),
       });
     }
 
