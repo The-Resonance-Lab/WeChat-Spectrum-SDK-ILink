@@ -16,6 +16,10 @@ import { normalizeAccountId } from "./ilink/index.js";
 export interface RunQRLoginOptions extends QRLoginOptions {
   /** Base URL to begin login against (defaults to the iLink production host). */
   baseUrl?: string;
+  /** Tencent connector compatibility version advertised during login. */
+  channelVersion?: string;
+  /** Upstream app identity for Tencent-side observability. */
+  botAgent?: string;
   /** Overall deadline for the whole flow, in ms (default 30 min). */
   timeoutMs?: number;
   /** Max genuine QR expiries to ride out before giving up (default 60). */
@@ -77,7 +81,11 @@ export async function runQRLogin(
   store: IlinkStateStore,
   opts: RunQRLoginOptions = {},
 ): Promise<IlinkCredentials> {
-  const api = new ApiClient({ baseUrl: opts.baseUrl });
+  const api = new ApiClient({
+    baseUrl: opts.baseUrl,
+    channelVersion: opts.channelVersion,
+    botAgent: opts.botAgent,
+  });
   const deadline = Date.now() + (opts.timeoutMs ?? 30 * 60_000);
   const maxRefreshes = opts.maxRefreshes ?? 60;
 

@@ -16,12 +16,21 @@ import type {
 
 const SERVER_HOLD_MS = 120;
 
+export interface FakeIlinkRequest {
+  method: string;
+  url: string;
+  headers: http.IncomingHttpHeaders;
+  body: string;
+}
+
 export class FakeIlinkServer {
   private server?: http.Server;
   private readonly updateQueue: GetUpdatesResp[] = [];
 
   /** Recorded sendmessage request bodies. */
   readonly sends: SendMessageReq[] = [];
+  /** Every request as it arrived on the wire (for protocol metadata tests). */
+  readonly requests: FakeIlinkRequest[] = [];
   /** Recorded getconfig request bodies. */
   readonly configs: GetConfigReq[] = [];
   /** Recorded sendtyping request bodies. */
@@ -79,6 +88,12 @@ export class FakeIlinkServer {
   ): Promise<void> {
     const url = req.url ?? "";
     const body = await this.readBody(req);
+    this.requests.push({
+      method: req.method ?? "",
+      url,
+      headers: req.headers,
+      body,
+    });
 
     if (url.includes("getupdates")) {
       this.pollCount++;

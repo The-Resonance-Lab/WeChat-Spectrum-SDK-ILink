@@ -19,6 +19,9 @@ export {
   DEFAULT_BASE_URL,
   CDN_BASE_URL,
   DEFAULT_BOT_TYPE,
+  DEFAULT_CHANNEL_VERSION,
+  DEFAULT_BOT_AGENT,
+  ILINK_APP_ID,
   // Patch P1/P2 error types (see UPSTREAM.md)
   LongPollTimeoutError,
   IlinkApiError,
