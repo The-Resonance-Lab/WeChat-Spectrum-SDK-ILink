@@ -124,6 +124,9 @@ restart.
   credentials — no redeploy needed.
 - **Session start:** never throws on missing credentials (that would kill the whole
   multi-provider app) — it starts degraded and self-heals after a QR login.
+- **Connector compatibility:** advertises Tencent's current `2.4.6` wire identity
+  consistently in `base_info` and the `iLink-App-*` headers. The advanced
+  `channelVersion` config override updates both representations together.
 
 ## Examples
 

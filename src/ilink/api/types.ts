@@ -54,6 +54,8 @@ export type TypingStatus = (typeof TypingStatus)[keyof typeof TypingStatus];
 /** Metadata attached to every outgoing CGI request. */
 export interface BaseInfo {
   channel_version?: string;
+  /** Upstream app identity used for connector observability. */
+  bot_agent?: string;
 }
 
 // ---------------------------------------------------------------------------

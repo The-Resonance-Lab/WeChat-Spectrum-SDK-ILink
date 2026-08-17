@@ -88,6 +88,17 @@ function throwIfRejected(
 
 export const DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com";
 export const CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c";
+/**
+ * Tencent connector version whose wire contract this client implements.
+ *
+ * This is intentionally independent of this package's own version. The iLink
+ * backend gates requests using both this value and its packed header form.
+ */
+export const DEFAULT_CHANNEL_VERSION = "2.4.6";
+/** iLink application id used by Tencent's connector. */
+export const ILINK_APP_ID = "bot";
+/** Independent-client attribution (observability only). */
+export const DEFAULT_BOT_AGENT = "wechat-ilink-photon-sdk/standalone";
 
 /** Default long-poll timeout for getUpdates requests. */
 const DEFAULT_LONG_POLL_TIMEOUT_MS = 35_000;
@@ -114,6 +125,41 @@ function randomWechatUin(): string {
   return Buffer.from(String(uint32), "utf-8").toString("base64");
 }
 
+/**
+ * Pack semver as the uint32 expected by iLink-App-ClientVersion:
+ * 0x00MMNNPP (major << 16 | minor << 8 | patch).
+ */
+function buildClientVersion(version: string): number {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    version.trim(),
+  );
+  if (!match) {
+    throw new TypeError(
+      `Invalid iLink channelVersion ${JSON.stringify(version)}; expected semantic version X.Y.Z`,
+    );
+  }
+
+  const parts = match.slice(1, 4).map(Number);
+  if (parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    throw new RangeError(
+      `Invalid iLink channelVersion ${JSON.stringify(version)}; each component must be between 0 and 255`,
+    );
+  }
+
+  const [major = 0, minor = 0, patch = 0] = parts;
+  return (major << 16) | (minor << 8) | patch;
+}
+
+/** Whether a value can be represented consistently in both iLink fields. */
+export function isValidChannelVersion(version: string): boolean {
+  try {
+    buildClientVersion(version);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // API client options
 // ---------------------------------------------------------------------------
@@ -122,8 +168,10 @@ export interface ApiClientOptions {
   baseUrl?: string;
   cdnBaseUrl?: string;
   token?: string;
-  /** Channel version string sent as base_info.channel_version. */
+  /** Connector compatibility version sent in the body and packed header. */
   channelVersion?: string;
+  /** Upstream app identity sent as base_info.bot_agent (observability only). */
+  botAgent?: string;
   /** Optional SKRouteTag header. */
   routeTag?: string;
 }
@@ -136,14 +184,20 @@ export class ApiClient {
   readonly baseUrl: string;
   readonly cdnBaseUrl: string;
   private token?: string;
-  private channelVersion: string;
-  private routeTag?: string;
+  private readonly channelVersion: string;
+  private readonly appClientVersion: number;
+  private readonly botAgent: string;
+  private readonly routeTag?: string;
 
   constructor(opts: ApiClientOptions = {}) {
     this.baseUrl = opts.baseUrl ?? DEFAULT_BASE_URL;
     this.cdnBaseUrl = opts.cdnBaseUrl ?? CDN_BASE_URL;
     this.token = opts.token;
-    this.channelVersion = opts.channelVersion ?? "standalone-0.1.0";
+    this.channelVersion = (
+      opts.channelVersion ?? DEFAULT_CHANNEL_VERSION
+    ).trim();
+    this.appClientVersion = buildClientVersion(this.channelVersion);
+    this.botAgent = opts.botAgent?.trim() || DEFAULT_BOT_AGENT;
     this.routeTag = opts.routeTag;
   }
 
@@ -161,7 +215,21 @@ export class ApiClient {
   // -----------------------------------------------------------------------
 
   private buildBaseInfo(): BaseInfo {
-    return { channel_version: this.channelVersion };
+    return {
+      channel_version: this.channelVersion,
+      bot_agent: this.botAgent,
+    };
+  }
+
+  private buildCommonHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      "iLink-App-Id": ILINK_APP_ID,
+      "iLink-App-ClientVersion": String(this.appClientVersion),
+    };
+    if (this.routeTag) {
+      headers.SKRouteTag = this.routeTag;
+    }
+    return headers;
   }
 
   private buildHeaders(): Record<string, string> {
@@ -172,12 +240,10 @@ export class ApiClient {
       "Content-Type": "application/json",
       AuthorizationType: "ilink_bot_token",
       "X-WECHAT-UIN": randomWechatUin(),
+      ...this.buildCommonHeaders(),
     };
     if (this.token?.trim()) {
       headers.Authorization = `Bearer ${this.token.trim()}`;
-    }
-    if (this.routeTag) {
-      headers.SKRouteTag = this.routeTag;
     }
     return headers;
   }
@@ -332,10 +398,7 @@ export class ApiClient {
       base,
     );
 
-    const headers: Record<string, string> = {};
-    if (this.routeTag) {
-      headers.SKRouteTag = this.routeTag;
-    }
+    const headers = this.buildCommonHeaders();
 
     const res = await fetch(url.toString(), { headers });
     if (!res.ok) {
@@ -360,12 +423,7 @@ export class ApiClient {
       base,
     );
 
-    const headers: Record<string, string> = {
-      "iLink-App-ClientVersion": "1",
-    };
-    if (this.routeTag) {
-      headers.SKRouteTag = this.routeTag;
-    }
+    const headers = this.buildCommonHeaders();
 
     const controller = new AbortController();
     const timer = setTimeout(

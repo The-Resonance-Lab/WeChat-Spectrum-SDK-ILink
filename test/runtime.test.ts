@@ -43,6 +43,23 @@ afterEach(async () => {
 });
 
 describe("IlinkRuntime", () => {
+  it("forwards configured connector identity to the poll client", async () => {
+    const { server } = await boot({
+      channelVersion: "3.7.9",
+      botAgent: "Example/1.0.0",
+    });
+
+    await waitFor(() => server.pollCount > 0);
+    const request = server.requests.find((candidate) =>
+      candidate.url.includes("getupdates"),
+    );
+    expect(request?.headers["ilink-app-clientversion"]).toBe("198409");
+    expect(JSON.parse(request?.body ?? "{}").base_info).toEqual({
+      channel_version: "3.7.9",
+      bot_agent: "Example/1.0.0",
+    });
+  });
+
   it("emits a claimed user message with the right shape, then acks", async () => {
     const { server, store, runtime, records } = await boot();
     server.pushUpdate({ msgs: [userText("hello")], get_updates_buf: "c1" });

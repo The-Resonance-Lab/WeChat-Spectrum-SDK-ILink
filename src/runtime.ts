@@ -288,6 +288,8 @@ export class IlinkRuntime {
         baseUrl: this.config.baseUrl ?? creds.baseUrl,
         cdnBaseUrl: this.config.cdnBaseUrl,
         token: creds.botToken,
+        channelVersion: this.config.channelVersion,
+        botAgent: this.config.botAgent,
       }),
       cursor: "",
       contextTokens: new Map(),

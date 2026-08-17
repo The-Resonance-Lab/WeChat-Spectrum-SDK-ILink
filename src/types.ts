@@ -3,6 +3,11 @@
  */
 import { z } from "zod";
 import type { Content } from "@spectrum-ts/core";
+import {
+  DEFAULT_BOT_AGENT,
+  DEFAULT_CHANNEL_VERSION,
+  isValidChannelVersion,
+} from "./ilink/api/client.js";
 import type { WeixinMessage } from "./ilink/index.js";
 import type { InboundProvenance } from "./filters.js";
 
@@ -284,6 +289,19 @@ export const wechatIlinkConfigSchema = z.object({
   baseUrl: z.string().url().optional(),
   /** CDN base URL override for media up/download. */
   cdnBaseUrl: z.string().url().optional(),
+  /**
+   * Tencent connector compatibility version advertised on the wire. Keep this
+   * aligned with a supported official connector release.
+   */
+  channelVersion: z
+    .string()
+    .trim()
+    .refine(isValidChannelVersion, {
+      message: "channelVersion must be X.Y.Z with components from 0 to 255",
+    })
+    .default(DEFAULT_CHANNEL_VERSION),
+  /** Upstream app identity for Tencent-side observability. */
+  botAgent: z.string().trim().min(1).max(256).default(DEFAULT_BOT_AGENT),
   /** Long-poll timeout hint (server may steer it). */
   longPollTimeoutMs: z.number().int().positive().default(35_000),
   /**

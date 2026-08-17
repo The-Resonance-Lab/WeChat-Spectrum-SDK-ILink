@@ -79,3 +79,14 @@ credential-scoped matches against durable outbound client-id receipts are
 filtered before claim/emit. Every outbound request client id is registered
 before provider I/O (including each multipart request) and settled afterward;
 the optional store hooks keep exact matching durable across races and restarts.
+
+### P7 — current connector identity (`src/ilink/api/client.ts`)
+
+The backend now rejects the embedded client's old `standalone-0.1.0` identity
+with an upgrade-required error. Requests now match Tencent connector `2.4.6`:
+`base_info.channel_version` is `2.4.6`, `iLink-App-Id` is `bot`, and
+`iLink-App-ClientVersion` is the packed decimal value `132102`. The same common
+headers are sent on POSTs and both QR endpoints, `base_info.bot_agent` identifies
+this independent SDK, and a validated `channelVersion` override derives both
+wire representations so they cannot drift. This compatibility version is
+deliberately separate from this package's own release version.
